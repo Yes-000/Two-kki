@@ -2,10 +2,26 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as ImagePicker from 'expo-image-picker';
 import { StatusBar } from 'expo-status-bar';
 import { useEffect, useMemo, useState } from 'react';
-import { Image, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
-import type { ActivityLevel, Goal, Sex } from '../../packages/domain/src/index';
+import { Image, Platform, Pressable, ScrollView, Share, StyleSheet, Text, TextInput, View } from 'react-native';
+import {
+  convertNutritionLabel,
+  scaleFood,
+  type ActivityLevel,
+  type FoodItem,
+  type Goal,
+  type Sex,
+} from '../../packages/domain/src/index';
+import {
+  foodDatabase,
+  inBodyOcr,
+  photoAnalysis,
+  QUICK_FOODS,
+  type PhotoAnalysisCandidate,
+} from './src/services';
 import {
   buildDayView,
+  buildExportPayload,
+  HEALTH_CONSENT_VERSION,
   buildWeightView,
   leanBodyMassOf,
   menuSuggestions,
@@ -13,6 +29,7 @@ import {
   todayRoutine,
   PORTION_FACTOR,
   type ExerciseRecord,
+  type HealthConsent,
   type InBodyRecord,
   type MealLabel,
   type MealRecord,
@@ -40,8 +57,10 @@ const GOAL_OPTIONS: Array<{ value: Goal; label: string }> = [
 ];
 const MEAL_LABELS: MealLabel[] = ['아침', '점심', '저녁', '간식'];
 const PORTIONS: Portion[] = ['적게', '보통', '많이'];
-type Tab = '오늘' | '체중' | '인바디·운동';
-const TABS: Tab[] = ['오늘', '체중', '인바디·운동'];
+type Tab = '오늘' | '체중' | '인바디·운동' | '내 정보';
+const TABS: Tab[] = ['오늘', '체중', '인바디·운동', '내 정보'];
+type RecordMode = '검색' | '사진' | '영양표' | '직접 입력';
+const RECORD_MODES: RecordMode[] = ['검색', '사진', '영양표', '직접 입력'];
 
 interface StoredState {
   profile: Profile | null;
@@ -51,6 +70,8 @@ interface StoredState {
   exercises?: ExerciseRecord[];
   /** 사진 먼저 저장: 확정 전 사진도 재시작 후 남는다. */
   draftPhotoUri?: string | null;
+  draftInbodyPhotoUri?: string | null;
+  consent?: HealthConsent | null;
 }
 
 function Chips<T extends string>({ options, value, onChange }: {
@@ -124,6 +145,26 @@ export default function App() {
   const [exMinutes, setExMinutes] = useState('');
   const [exKcal, setExKcal] = useState('');
   const [exError, setExError] = useState('');
+  const [consent, setConsent] = useState<HealthConsent | null>(null);
+  const [recordMode, setRecordMode] = useState<RecordMode>('검색');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchResults, setSearchResults] = useState<FoodItem[]>([]);
+  const [searchSource, setSearchSource] = useState('');
+  const [pendingNutrients, setPendingNutrients] = useState<{
+    carbsG: number; fatG: number; sodiumMg: number; source: string;
+  } | null>(null);
+  const [candidates, setCandidates] = useState<PhotoAnalysisCandidate[]>([]);
+  const [analyzing, setAnalyzing] = useState(false);
+  const [labelBasis, setLabelBasis] = useState('');
+  const [labelEaten, setLabelEaten] = useState('');
+  const [labelKcal, setLabelKcal] = useState('');
+  const [labelProtein, setLabelProtein] = useState('');
+  const [labelCarbs, setLabelCarbs] = useState('');
+  const [labelFat, setLabelFat] = useState('');
+  const [labelSodium, setLabelSodium] = useState('');
+  const [draftInbodyPhotoUri, setDraftInbodyPhotoUri] = useState<string | null>(null);
+  const [exportText, setExportText] = useState('');
+  const [confirmDelete, setConfirmDelete] = useState(false);
 
   useEffect(() => {
     AsyncStorage.getItem(STORAGE_KEY)
@@ -136,6 +177,8 @@ export default function App() {
           setInbodies(stored.inbodies ?? []);
           setExercises(stored.exercises ?? []);
           setDraftPhotoUri(stored.draftPhotoUri ?? null);
+          setDraftInbodyPhotoUri(stored.draftInbodyPhotoUri ?? null);
+          setConsent(stored.consent ?? null);
         }
       })
       .catch(() => undefined)
@@ -146,9 +189,10 @@ export default function App() {
     if (!loaded) return;
     const stored: StoredState = {
       profile, records, weights, inbodies, exercises, draftPhotoUri,
+      draftInbodyPhotoUri, consent,
     };
     AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(stored)).catch(() => undefined);
-  }, [loaded, profile, records, weights, inbodies, exercises, draftPhotoUri]);
+  }, [loaded, profile, records, weights, inbodies, exercises, draftPhotoUri, draftInbodyPhotoUri, consent]);
 
   const dateKey = todayKey();
   const todayRecords = useMemo(
@@ -195,7 +239,7 @@ export default function App() {
     setResistance(profile.resistanceTraining); setEditingProfile(true);
   };
 
-  const pickPhoto = async (fromCamera: boolean) => {
+  const pickPhoto = async (fromCamera: boolean, target: 'meal' | 'inbody' = 'meal') => {
     try {
       if (fromCamera && Platform.OS !== 'web') {
         const permission = await ImagePicker.requestCameraPermissionsAsync();
@@ -215,8 +259,14 @@ export default function App() {
       const uri = asset.base64
         ? `data:image/jpeg;base64,${asset.base64}`
         : asset.uri;
-      setDraftPhotoUri(uri);
-      setFormError('');
+      if (target === 'inbody') {
+        setDraftInbodyPhotoUri(uri);
+        setIbError('');
+      } else {
+        setDraftPhotoUri(uri);
+        setCandidates([]);
+        setFormError('');
+      }
     } catch {
       setFormError('사진을 가져오지 못했어요. 다시 시도해 주세요.');
     }
@@ -234,7 +284,13 @@ export default function App() {
       kcal: Math.round(baseKcal * factor), proteinG: Math.round(baseProtein * factor),
       dateKey, createdAt: Date.now(),
       photoUri: draftPhotoUri ?? undefined, portion,
+      carbsG: pendingNutrients ? Math.round(pendingNutrients.carbsG * factor * 10) / 10 : undefined,
+      fatG: pendingNutrients ? Math.round(pendingNutrients.fatG * factor * 10) / 10 : undefined,
+      sodiumMg: pendingNutrients ? Math.round(pendingNutrients.sodiumMg * factor) : undefined,
+      source: pendingNutrients?.source ?? '직접 입력',
     }]);
+    setPendingNutrients(null);
+    setCandidates([]);
     setMealName(''); setMealKcal(''); setMealProtein(''); setPortion('보통');
     setDraftPhotoUri(null);
     const order: MealLabel[] = ['아침', '점심', '저녁'];
@@ -271,7 +327,9 @@ export default function App() {
     setInbodies((prev) => [...prev, {
       id: `${Date.now()}`, dateKey, weightKg, skeletalMuscleKg, bodyFatPercent,
       segmental, createdAt: Date.now(),
+      photoUri: draftInbodyPhotoUri ?? undefined,
     }]);
+    setDraftInbodyPhotoUri(null);
   };
 
   const addExercise = () => {
@@ -287,12 +345,172 @@ export default function App() {
     setExName(''); setExMinutes(''); setExKcal('');
   };
 
+  const runSearch = async (query: string) => {
+    setSearchQuery(query);
+    if (!query.trim()) {
+      setSearchResults([]);
+      setSearchSource('');
+      return;
+    }
+    try {
+      const result = await foodDatabase.search(query.trim());
+      setSearchResults(result.items);
+      setSearchSource(
+        result.source === 'mfds'
+          ? '식약처 식품영양성분DB 결과예요.'
+          : '내장 음식 데이터 추정치예요. 식약처 DB 키를 연결하면 실제 값으로 바뀌어요.',
+      );
+    } catch {
+      setSearchResults([]);
+      setSearchSource('검색에 실패했어요. 직접 입력으로 기록할 수 있어요.');
+    }
+  };
+
+  const selectFood = (food: FoodItem) => {
+    const scaled = scaleFood(food, 1);
+    setMealName(food.name);
+    setMealKcal(String(scaled.kcal));
+    setMealProtein(String(scaled.proteinG));
+    setPendingNutrients({
+      carbsG: scaled.carbsG, fatG: scaled.fatG, sodiumMg: scaled.sodiumMg,
+      source: food.source,
+    });
+    setFormError('');
+  };
+
+  const labelPreview = convertNutritionLabel({
+    basisAmount: Number(labelBasis),
+    eatenAmount: Number(labelEaten),
+    kcal: Number(labelKcal),
+    proteinG: Number(labelProtein || '0'),
+    carbsG: Number(labelCarbs || '0'),
+    fatG: Number(labelFat || '0'),
+    sodiumMg: Number(labelSodium || '0'),
+  });
+
+  const applyLabel = () => {
+    if (!labelPreview) {
+      setFormError('영양성분표의 기준량·먹은 양·열량을 입력해 주세요.');
+      return;
+    }
+    setMealKcal(String(labelPreview.kcal));
+    setMealProtein(String(labelPreview.proteinG));
+    setPortion('보통');
+    setPendingNutrients({
+      carbsG: labelPreview.carbsG, fatG: labelPreview.fatG,
+      sodiumMg: labelPreview.sodiumMg, source: '영양성분표',
+    });
+    setFormError('');
+  };
+
+  const analyzePhoto = async () => {
+    if (!draftPhotoUri) return;
+    setAnalyzing(true);
+    try {
+      const result = await photoAnalysis.analyze(draftPhotoUri);
+      if (!result || result.length === 0) {
+        setFormError('분석 후보가 없어요. 이름과 양을 직접 확인해 주세요.');
+      } else {
+        setCandidates(result);
+        setFormError('');
+      }
+    } catch {
+      setFormError('사진 분석에 실패했어요. 직접 입력으로 기록할 수 있어요.');
+    } finally {
+      setAnalyzing(false);
+    }
+  };
+
+  const selectCandidate = (candidate: PhotoAnalysisCandidate) => {
+    setMealName(candidate.foodName);
+    setMealKcal(String(Math.round((candidate.kcalRange.min + candidate.kcalRange.max) / 2)));
+    setMealProtein(String(candidate.proteinG));
+    setPendingNutrients(null);
+    setFormError('');
+  };
+
+  const recognizeInbody = async () => {
+    if (!draftInbodyPhotoUri) return;
+    try {
+      const result = await inBodyOcr.recognize(draftInbodyPhotoUri);
+      if (!result) {
+        setIbError('읽어낸 숫자가 없어요. 결과지를 보고 직접 입력해 주세요.');
+        return;
+      }
+      if (result.weightKg) setIbWeight(String(result.weightKg));
+      if (result.skeletalMuscleKg) setIbMuscle(String(result.skeletalMuscleKg));
+      if (result.bodyFatPercent) setIbFat(String(result.bodyFatPercent));
+      if (result.segmentalPercent) {
+        setIbSeg((prev) => ({
+          leftArm: result.segmentalPercent?.leftArm ? String(result.segmentalPercent.leftArm) : prev.leftArm,
+          rightArm: result.segmentalPercent?.rightArm ? String(result.segmentalPercent.rightArm) : prev.rightArm,
+          trunk: result.segmentalPercent?.trunk ? String(result.segmentalPercent.trunk) : prev.trunk,
+          leftLeg: result.segmentalPercent?.leftLeg ? String(result.segmentalPercent.leftLeg) : prev.leftLeg,
+          rightLeg: result.segmentalPercent?.rightLeg ? String(result.segmentalPercent.rightLeg) : prev.rightLeg,
+        }));
+      }
+      setIbError('읽어낸 숫자를 결과지와 비교해 확인한 뒤 저장해 주세요.');
+    } catch {
+      setIbError('결과지 읽기에 실패했어요. 직접 입력해 주세요.');
+    }
+  };
+
+  const exportData = async () => {
+    const text = buildExportPayload({ profile, records, weights, inbodies, exercises, consent });
+    setExportText(text);
+    try {
+      await Share.share({ title: '다음두끼 기록 내보내기', message: text });
+    } catch {
+      // 공유를 취소해도 아래 텍스트로 복사할 수 있다.
+    }
+  };
+
+  const deleteAllData = async () => {
+    setProfile(null);
+    setRecords([]);
+    setWeights([]);
+    setInbodies([]);
+    setExercises([]);
+    setDraftPhotoUri(null);
+    setDraftInbodyPhotoUri(null);
+    setConsent(null);
+    setExportText('');
+    setConfirmDelete(false);
+    setTab('오늘');
+    await AsyncStorage.removeItem(STORAGE_KEY).catch(() => undefined);
+  };
+
   if (!loaded) {
     return (
       <View style={[styles.screen, styles.center]}>
         <Text style={styles.sub}>기록을 불러오고 있어요…</Text>
         <StatusBar style="dark" />
       </View>
+    );
+  }
+
+  if (!consent) {
+    return (
+      <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
+        <Text style={styles.brand}>다음두끼</Text>
+        <Text style={styles.title}>건강 기록 사용에{'\n'}동의해 주세요</Text>
+        <Text style={styles.sub}>
+          식사·체중·인바디 기록은 건강정보예요. 다음두끼는 이 기록을 다음 두 끼니와
+          운동 추천 계산에만 써요.
+        </Text>
+        <View style={styles.card}>
+          <Text style={styles.menu}>· 기록은 지금 이 기기에만 저장돼요. 서버로 보내지 않아요.</Text>
+          <Text style={styles.menu}>· 사진 자동 분석을 연결하게 되면, 사진을 보내기 전에 따로 동의를 받아요.</Text>
+          <Text style={styles.menu}>· 내 정보 탭에서 언제든 기록을 내보내거나 전부 지울 수 있어요.</Text>
+          <Text style={styles.menu}>· 추천은 추정값이에요. 질병 진단이나 치료를 대신하지 않아요.</Text>
+        </View>
+        <Pressable accessibilityRole="button" style={styles.primaryButton}
+          onPress={() => setConsent({ agreedAt: Date.now(), version: HEALTH_CONSENT_VERSION })}>
+          <Text style={styles.primaryButtonText}>동의하고 시작하기</Text>
+        </Pressable>
+        <Text style={styles.footnote}>동의하지 않으면 기록을 저장할 수 없어 앱을 쓸 수 없어요.</Text>
+        <StatusBar style="dark" />
+      </ScrollView>
     );
   }
 
@@ -371,6 +589,7 @@ export default function App() {
                     <Text style={styles.sub}>
                       {record.kcal.toLocaleString()}kcal · 단백질 {record.proteinG}g
                       {record.portion ? ` · ${record.portion} 양` : ''}
+                      {record.source ? ` · ${record.source}` : ''}
                     </Text>
                   </View>
                   <Pressable accessibilityRole="button" accessibilityLabel={`${record.name} 기록 삭제`}
@@ -418,6 +637,83 @@ export default function App() {
             <Text style={styles.sectionLabel}>끼니 기록하기</Text>
             <Chips options={MEAL_LABELS.map((label) => ({ value: label, label }))}
               value={mealLabel} onChange={setMealLabel} />
+            <View style={{ height: 10 }} />
+            <Chips options={RECORD_MODES.map((mode) => ({ value: mode, label: mode }))}
+              value={recordMode} onChange={setRecordMode} />
+
+            {recordMode === '검색' ? (
+              <View>
+                <TextInput value={searchQuery} onChangeText={runSearch}
+                  placeholder="음식 이름 검색 (예: 김치찌개, 김밥, 닭가슴살)"
+                  placeholderTextColor={COLORS.sub}
+                  style={styles.textInput} accessibilityLabel="음식 검색" />
+                {searchSource ? <Text style={styles.footnote}>{searchSource}</Text> : null}
+                {searchQuery.trim() === '' ? (
+                  <View>
+                    <Text style={styles.sub}>자주 먹는 음식</Text>
+                    <View style={styles.chipRow}>
+                      {QUICK_FOODS.map((food) => (
+                        <Pressable key={food.id} accessibilityRole="button"
+                          onPress={() => selectFood(food)} style={styles.chip}>
+                          <Text style={styles.chipText}>{food.name} {food.kcal}kcal</Text>
+                        </Pressable>
+                      ))}
+                    </View>
+                  </View>
+                ) : null}
+                {searchResults.map((food) => (
+                  <Pressable key={food.id} accessibilityRole="button"
+                    accessibilityLabel={`${food.name} 선택`}
+                    onPress={() => selectFood(food)} style={styles.recordRow}>
+                    <View style={styles.recordBody}>
+                      <Text style={styles.recordTitle}>{food.name}</Text>
+                      <Text style={styles.sub}>
+                        {food.servingLabel} · {food.kcal.toLocaleString()}kcal · 단백질 {food.proteinG}g
+                        {' '}· 탄수화물 {food.carbsG}g · 지방 {food.fatG}g · 나트륨 {food.sodiumMg.toLocaleString()}mg
+                      </Text>
+                    </View>
+                    <Text style={styles.textButtonLabel}>선택</Text>
+                  </Pressable>
+                ))}
+                {searchQuery.trim() !== '' && searchResults.length === 0 ? (
+                  <Text style={styles.empty}>검색 결과가 없어요. 직접 입력으로 기록해 주세요.</Text>
+                ) : null}
+              </View>
+            ) : null}
+
+            {recordMode === '영양표' ? (
+              <View>
+                <Text style={styles.sub}>
+                  포장지의 영양성분표를 그대로 옮기고, 먹은 양을 넣으면 환산해요.
+                  기준량은 표가 총 내용량 기준인지 1회 제공량 기준인지에 맞춰 넣어 주세요.
+                </Text>
+                <View style={styles.fieldRow}>
+                  <NumberField label="표 기준량" value={labelBasis} onChange={setLabelBasis} suffix="g·ml" />
+                  <NumberField label="먹은 양" value={labelEaten} onChange={setLabelEaten} suffix="g·ml" />
+                </View>
+                <View style={styles.fieldRow}>
+                  <NumberField label="기준량당 열량" value={labelKcal} onChange={setLabelKcal} suffix="kcal" />
+                  <NumberField label="단백질" value={labelProtein} onChange={setLabelProtein} suffix="g" />
+                </View>
+                <View style={styles.fieldRow}>
+                  <NumberField label="탄수화물" value={labelCarbs} onChange={setLabelCarbs} suffix="g" />
+                  <NumberField label="지방" value={labelFat} onChange={setLabelFat} suffix="g" />
+                  <NumberField label="나트륨" value={labelSodium} onChange={setLabelSodium} suffix="mg" />
+                </View>
+                {labelPreview ? (
+                  <Text style={styles.recalcNote}>
+                    먹은 양으로 환산하면 약 {labelPreview.kcal.toLocaleString()}kcal · 단백질 {labelPreview.proteinG}g
+                    {' '}· 탄수화물 {labelPreview.carbsG}g · 지방 {labelPreview.fatG}g · 나트륨 {labelPreview.sodiumMg.toLocaleString()}mg이에요.
+                  </Text>
+                ) : null}
+                <Pressable accessibilityRole="button" onPress={applyLabel} style={styles.secondaryButtonWide}>
+                  <Text style={styles.secondaryButtonText}>환산값으로 채우기</Text>
+                </Pressable>
+              </View>
+            ) : null}
+
+            {recordMode === '사진' || recordMode === '직접 입력' ? (
+            <View>
             <View style={styles.photoRow}>
               <Pressable accessibilityRole="button" onPress={() => pickPhoto(true)} style={styles.secondaryButton}>
                 <Text style={styles.secondaryButtonText}>사진 찍기</Text>
@@ -439,6 +735,42 @@ export default function App() {
                   <Text style={styles.deleteLabel}>지우기</Text>
                 </Pressable>
               </View>
+            ) : null}
+            {recordMode === '사진' && draftPhotoUri ? (
+              photoAnalysis.configured ? (
+                <View>
+                  <Pressable accessibilityRole="button" onPress={analyzePhoto}
+                    style={styles.secondaryButtonWide}>
+                    <Text style={styles.secondaryButtonText}>
+                      {analyzing ? '사진을 분석하고 있어요…' : 'AI로 음식 후보 찾기'}
+                    </Text>
+                  </Pressable>
+                  {candidates.map((candidate) => (
+                    <Pressable key={candidate.foodName} accessibilityRole="button"
+                      accessibilityLabel={`${candidate.foodName} 후보 선택`}
+                      onPress={() => selectCandidate(candidate)} style={styles.recordRow}>
+                      <View style={styles.recordBody}>
+                        <Text style={styles.recordTitle}>{candidate.foodName}</Text>
+                        <Text style={styles.sub}>
+                          약 {candidate.kcalRange.min.toLocaleString()}–{candidate.kcalRange.max.toLocaleString()}kcal
+                          {' '}· 단백질 {candidate.proteinG}g · 확신도 {Math.round(candidate.confidence * 100)}%
+                        </Text>
+                      </View>
+                      <Text style={styles.textButtonLabel}>선택</Text>
+                    </Pressable>
+                  ))}
+                  {candidates.length > 0 ? (
+                    <Text style={styles.footnote}>후보를 고른 뒤 양 조절 칩으로 확정해 주세요. 분석값은 추정이에요.</Text>
+                  ) : null}
+                </View>
+              ) : (
+                <Text style={styles.footnote}>
+                  AI 사진 분석은 아직 연결되지 않았어요. 분석 서비스 키를 연결하면 후보가 뜨고,
+                  지금은 이름과 양을 직접 확인해 확정해요.
+                </Text>
+              )
+            ) : null}
+            </View>
             ) : null}
             <TextInput value={mealName} onChangeText={setMealName}
               placeholder="음식 이름 (예: 김치찌개 정식)" placeholderTextColor={COLORS.sub}
@@ -574,6 +906,40 @@ export default function App() {
             </View>
 
             <Text style={styles.sectionLabel}>인바디 결과 입력</Text>
+            <View style={styles.photoRow}>
+              <Pressable accessibilityRole="button" onPress={() => pickPhoto(true, 'inbody')} style={styles.secondaryButton}>
+                <Text style={styles.secondaryButtonText}>결과지 찍기</Text>
+              </Pressable>
+              <Pressable accessibilityRole="button" onPress={() => pickPhoto(false, 'inbody')} style={styles.secondaryButton}>
+                <Text style={styles.secondaryButtonText}>앨범에서 고르기</Text>
+              </Pressable>
+            </View>
+            {draftInbodyPhotoUri ? (
+              <View>
+                <View style={styles.draftRow}>
+                  <Image source={{ uri: draftInbodyPhotoUri }} style={styles.draftThumb}
+                    accessibilityLabel="인바디 결과지 사진" />
+                  <View style={styles.recordBody}>
+                    <Text style={styles.recordTitle}>결과지 사진을 첨부했어요</Text>
+                    <Text style={styles.sub}>
+                      {inBodyOcr.configured
+                        ? '숫자를 읽어 채운 뒤, 결과지와 비교해 확인해 주세요.'
+                        : '자동 읽기는 아직 연결되지 않았어요. 결과지를 보며 숫자를 입력해 주세요.'}
+                    </Text>
+                  </View>
+                  <Pressable accessibilityRole="button" accessibilityLabel="결과지 사진 지우기"
+                    onPress={() => setDraftInbodyPhotoUri(null)} style={styles.textButton}>
+                    <Text style={styles.deleteLabel}>지우기</Text>
+                  </Pressable>
+                </View>
+                {inBodyOcr.configured ? (
+                  <Pressable accessibilityRole="button" onPress={recognizeInbody}
+                    style={styles.secondaryButtonWide}>
+                    <Text style={styles.secondaryButtonText}>결과지 숫자 읽어오기</Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            ) : null}
             <View style={styles.fieldRow}>
               <NumberField label="체중" value={ibWeight} onChange={setIbWeight} suffix="kg" />
               <NumberField label="골격근량" value={ibMuscle} onChange={setIbMuscle} suffix="kg" />
@@ -599,6 +965,63 @@ export default function App() {
             <Pressable accessibilityRole="button" onPress={addInbody} style={styles.primaryButton}>
               <Text style={styles.primaryButtonText}>인바디 기록 저장하기</Text>
             </Pressable>
+          </View>
+        ) : null}
+
+        {tab === '내 정보' ? (
+          <View>
+            <Text style={styles.title}>내 정보와 기록 관리</Text>
+            <Text style={styles.sub}>
+              식사·체중·인바디 기록은 건강정보예요. 지금은 이 기기에만 저장되고
+              서버로 보내지 않아요. 사진 자동 분석처럼 외부 전송이 생기면 보내기 전에
+              따로 동의를 받아요.
+            </Text>
+            <View style={styles.card}>
+              <Text style={styles.cardLabel}>건강정보 동의</Text>
+              <Text style={styles.menu}>
+                {consent
+                  ? `${new Date(consent.agreedAt).toLocaleDateString('ko-KR')}에 동의했어요.`
+                  : '아직 동의하지 않았어요.'}
+              </Text>
+              <Text style={styles.menu}>동의를 철회하려면 아래에서 모든 기록을 지워 주세요.</Text>
+            </View>
+            <View style={styles.card}>
+              <Text style={styles.cardLabel}>기록 현황</Text>
+              <Text style={styles.menu}>
+                끼니 {records.length}개 · 체중 {weights.length}개 · 인바디 {inbodies.length}개 · 운동 {exercises.length}개
+              </Text>
+            </View>
+            <Pressable accessibilityRole="button" onPress={exportData} style={styles.primaryButton}>
+              <Text style={styles.primaryButtonText}>기록 내보내기 (JSON)</Text>
+            </Pressable>
+            {exportText ? (
+              <Text selectable style={styles.exportBox}>{exportText}</Text>
+            ) : (
+              <Text style={styles.footnote}>사진 원본은 용량 때문에 내보내기에서 제외돼요.</Text>
+            )}
+            {!confirmDelete ? (
+              <Pressable accessibilityRole="button" onPress={() => setConfirmDelete(true)}
+                style={styles.dangerButton}>
+                <Text style={styles.dangerButtonText}>모든 기록 지우기</Text>
+              </Pressable>
+            ) : (
+              <View>
+                <Text style={styles.error}>
+                  프로필·끼니·체중·인바디·운동 기록과 사진이 이 기기에서 전부 지워져요. 되돌릴 수 없어요.
+                </Text>
+                <Pressable accessibilityRole="button" onPress={deleteAllData} style={styles.dangerButton}>
+                  <Text style={styles.dangerButtonText}>정말 전부 지우기</Text>
+                </Pressable>
+                <Pressable accessibilityRole="button" onPress={() => setConfirmDelete(false)}
+                  style={styles.secondaryButtonWide}>
+                  <Text style={styles.secondaryButtonText}>취소</Text>
+                </Pressable>
+              </View>
+            )}
+            <Text style={styles.footnote}>
+              다음두끼의 추천은 기록 기반 추정값이에요. 질병 진단·치료를 대신하지 않으며,
+              통증이나 이상 증상이 있으면 전문가와 상담해 주세요.
+            </Text>
           </View>
         ) : null}
       </ScrollView>
@@ -644,6 +1067,10 @@ const styles = StyleSheet.create({
   primaryButtonText: { color: '#FFFFFF', fontSize: 16, fontWeight: '700', textAlign: 'center' },
   secondaryButton: { flex: 1, minHeight: 52, borderRadius: 14, borderWidth: 1, borderColor: COLORS.green, backgroundColor: COLORS.surface, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 12 },
   secondaryButtonText: { color: COLORS.green, fontSize: 15, fontWeight: '700' },
+  secondaryButtonWide: { minHeight: 52, borderRadius: 14, borderWidth: 1, borderColor: COLORS.green, backgroundColor: COLORS.surface, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 12, marginTop: 14 },
+  dangerButton: { minHeight: 56, borderRadius: 14, borderWidth: 1, borderColor: COLORS.orange, backgroundColor: COLORS.surface, alignItems: 'center', justifyContent: 'center', marginTop: 24, paddingHorizontal: 16 },
+  dangerButtonText: { color: COLORS.orange, fontSize: 16, fontWeight: '700' },
+  exportBox: { fontSize: 12, color: COLORS.sub, marginTop: 14, lineHeight: 17 },
   photoRow: { flexDirection: 'row', gap: 12, marginTop: 14 },
   draftRow: { flexDirection: 'row', alignItems: 'center', gap: 12, marginTop: 14, backgroundColor: COLORS.greenSoft, borderRadius: 14, padding: 12 },
   draftThumb: { width: 64, height: 64, borderRadius: 10 },

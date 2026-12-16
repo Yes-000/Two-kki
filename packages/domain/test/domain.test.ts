@@ -173,7 +173,7 @@ test("인바디 부위별 근육량으로 약한 부위와 좌우 불균형을 �
   const focus = exerciseFocus({
     leftArm: 92, rightArm: 99, trunk: 101, leftLeg: 88, rightLeg: 90,
   });
-  assert.equal(focus.weakRegions[0].region, "leftLeg");
+  assert.equal(focus.weakRegions[0]?.region, "leftLeg");
   assert.ok(focus.imbalances.some((i) => i.pair === "팔 좌우"));
   assert.equal(focus.emphasizeWeakRegions, true);
 });

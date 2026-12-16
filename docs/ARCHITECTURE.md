@@ -13,13 +13,16 @@
 
 ```text
 apps/
-  mobile/     React Native(Expo) + TypeScript — 카메라·푸시·HealthKit/Health Connect
-  api/        모듈러 모놀리스 + PostgreSQL
+  mobile/     React Native(Expo) + TypeScript — 화면 전부 한글, 로컬 저장
+              src/services.ts에 식약처 DB·사진 분석·인바디 OCR 어댑터
+  api/        계정·동기화 API 스캐폴드 (의존성 없는 Node, 인메모리 저장소,
+              PostgreSQL 교체 지점은 Store 인터페이스)
 packages/
-  domain/     계산 엔진 (구현됨, 테스트 13개)
+  domain/     계산 엔진 + 한국 음식 데이터셋 + 영양성분표 환산 (테스트 포함)
 docs/
   PLAN.md         기획안
   ARCHITECTURE.md 이 문서
+  INTEGRATIONS.md 외부 서비스 연결 가이드 (필요한 키·계정 명시)
 ```
 
 ## 데이터 모델 방향

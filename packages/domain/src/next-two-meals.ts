@@ -163,8 +163,8 @@ export function planNextTwoMeals(input: NextTwoMealsInput): NextTwoMealsPlan {
       );
     }
 
-    if (cut > 0 && tomorrowSlots.length > 0) {
-      const first = tomorrowSlots[0];
+    const first = tomorrowSlots[0];
+    if (cut > 0 && first) {
       const carryCap = Math.min(
         input.dailyKcal * POLICY.carryOverRatioCap,
         POLICY.carryOverKcalCap,

@@ -7,10 +7,11 @@
   "name": "two-kki",
   "private": true,
   "scripts": {
-    "test": "node --test packages/domain/test/domain.test.ts",
+    "test": "node --test packages/domain/test/*.test.ts",
     "typecheck": "tsc --noEmit -p packages/domain/tsconfig.json",
     "typecheck:mobile": "npm --prefix apps/mobile run typecheck",
-    "start:mobile": "npm --prefix apps/mobile run start"
+    "start:mobile": "npm --prefix apps/mobile run start",
+    "test:api": "npm --prefix apps/api test"
   },
   "type": "module",
   "version": "0.1.0"

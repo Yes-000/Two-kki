@@ -44,6 +44,12 @@ export interface MealRecord {
   /** 음식 사진. 기기 파일 URI 또는 data URI. AI 분석 전 단계라 값은 사용자가 확정한다. */
   photoUri?: string;
   portion?: Portion;
+  /** 검색·영양성분표로 기록한 경우의 추가 영양소. 모르면 생략 */
+  carbsG?: number;
+  fatG?: number;
+  sodiumMg?: number;
+  /** 값의 출처. 예: 내장 음식 데이터, 식약처 식품영양성분DB, 영양성분표, 직접 입력 */
+  source?: string;
 }
 
 export interface WeightRecord {
@@ -62,6 +68,47 @@ export interface InBodyRecord {
   /** 부위별 근육량, 표준 대비 % */
   segmental: SegmentalMuscle;
   createdAt: number;
+  /** 결과지 사진. OCR 연동 전에는 첨부만 하고 숫자는 사용자가 확인한다. */
+  photoUri?: string;
+}
+
+/** 건강정보 처리 동의. 민감정보라 일반 이용 동의와 분리해 받는다. */
+export interface HealthConsent {
+  /** 건강·식사 기록을 기기에 저장하고 계산에 쓰는 것에 대한 동의 */
+  agreedAt: number;
+  /** 사진 분석 등 외부 전송이 생기면 별도 동의를 다시 받는다. */
+  version: number;
+}
+
+export const HEALTH_CONSENT_VERSION = 1;
+
+/** 데이터 내보내기(JSON) 페이로드. 사진 원본은 용량 때문에 제외하고 존재 여부만 남긴다. */
+export function buildExportPayload(state: {
+  profile: Profile | null;
+  records: MealRecord[];
+  weights: WeightRecord[];
+  inbodies: InBodyRecord[];
+  exercises: ExerciseRecord[];
+  consent: HealthConsent | null;
+}): string {
+  const stripPhoto = <T extends { photoUri?: string }>(item: T) => ({
+    ...item,
+    photoUri: item.photoUri ? '(사진 있음, 내보내기에서 제외)' : undefined,
+  });
+  return JSON.stringify(
+    {
+      앱: '다음두끼',
+      내보낸시각: new Date().toISOString(),
+      동의: state.consent,
+      프로필: state.profile,
+      끼니기록: state.records.map(stripPhoto),
+      체중기록: state.weights,
+      인바디기록: state.inbodies.map(stripPhoto),
+      운동기록: state.exercises,
+    },
+    null,
+    2,
+  );
 }
 
 export interface ExerciseRecord {
