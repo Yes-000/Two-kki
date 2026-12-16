@@ -13,6 +13,15 @@
         "backgroundColor": "#FAF7F2"
       },
       "predictiveBackGestureEnabled": false
-    }
+    },
+    "plugins": [
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "음식 사진을 기록에 붙이기 위해 사진 접근이 필요해요.",
+          "cameraPermission": "음식 사진을 찍어 기록하기 위해 카메라 접근이 필요해요."
+        }
+      ]
+    ]
   }
 }

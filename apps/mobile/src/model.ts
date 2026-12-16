@@ -1,12 +1,18 @@
 import {
+  assessWeightTrend,
   dailyTarget,
   estimateBmr,
+  exerciseFocus,
   planNextTwoMeals,
   type ActivityLevel,
+  type BodyRegion,
+  type ExerciseFocus,
   type Goal,
   type MealSlot,
   type NextTwoMealsPlan,
+  type SegmentalMuscle,
   type Sex,
+  type WeightTrend,
 } from '../../../packages/domain/src/index';
 
 export interface Profile {
@@ -21,6 +27,11 @@ export interface Profile {
 
 export type MealLabel = '아침' | '점심' | '저녁' | '간식';
 
+export type Portion = '적게' | '보통' | '많이';
+
+/** 양 조절 칩 배율. 보통 기준 입력값에 곱해 최종 기록값을 만든다. */
+export const PORTION_FACTOR: Record<Portion, number> = { 적게: 0.7, 보통: 1, 많이: 1.3 };
+
 export interface MealRecord {
   id: string;
   label: MealLabel;
@@ -30,6 +41,42 @@ export interface MealRecord {
   /** 로컬 날짜 YYYY-MM-DD */
   dateKey: string;
   createdAt: number;
+  /** 음식 사진. 기기 파일 URI 또는 data URI. AI 분석 전 단계라 값은 사용자가 확정한다. */
+  photoUri?: string;
+  portion?: Portion;
+}
+
+export interface WeightRecord {
+  id: string;
+  dateKey: string;
+  weightKg: number;
+  createdAt: number;
+}
+
+export interface InBodyRecord {
+  id: string;
+  dateKey: string;
+  weightKg: number;
+  skeletalMuscleKg: number;
+  bodyFatPercent: number;
+  /** 부위별 근육량, 표준 대비 % */
+  segmental: SegmentalMuscle;
+  createdAt: number;
+}
+
+export interface ExerciseRecord {
+  id: string;
+  dateKey: string;
+  name: string;
+  minutes: number;
+  /** 평소 활동량에 포함되지 않은 추가 운동 추정 소모(kcal) */
+  extraKcal: number;
+  createdAt: number;
+}
+
+/** 인바디 체중·체지방률에서 제지방량을 도출한다. */
+export function leanBodyMassOf(inbody: InBodyRecord): number {
+  return Math.round(inbody.weightKg * (1 - inbody.bodyFatPercent / 100) * 10) / 10;
 }
 
 export const MAIN_MEALS: Array<Exclude<MealLabel, '간식'>> = ['아침', '점심', '저녁'];
@@ -74,8 +121,20 @@ function slot(
  * 오늘 기록에서 다음 두 끼니 계획을 도출한다. 추천은 저장하지 않고
  * 기록이 바뀔 때마다 이 함수로 다시 계산한다.
  */
-export function buildDayView(profile: Profile, records: MealRecord[], dateKey: string): DayView {
-  const bmr = estimateBmr(profile);
+export interface DayExtras {
+  /** 인바디 제지방량(kg). 있으면 기초대사량을 체성분 기준으로 다시 계산한다. */
+  leanBodyMassKg?: number;
+  /** 오늘 추가 운동 추정 소모(kcal). 엔진이 50%까지만 예산에 반영한다. */
+  exerciseExtraKcal?: number;
+}
+
+export function buildDayView(
+  profile: Profile,
+  records: MealRecord[],
+  dateKey: string,
+  extras: DayExtras = {},
+): DayView {
+  const bmr = estimateBmr({ ...profile, leanBodyMassKg: extras.leanBodyMassKg });
   const target = dailyTarget({
     sex: profile.sex,
     weightKg: profile.weightKg,
@@ -111,6 +170,7 @@ export function buildDayView(profile: Profile, records: MealRecord[], dateKey: s
     snackReserveKcal: Math.max(0, Math.round(target.targetKcal * SHARE.간식) - snackEaten),
     snackReserveProteinG: Math.max(0, Math.round(target.proteinG * SHARE.간식) - snackProteinEaten),
     nextMeals: [slots[0], slots[1]],
+    exerciseExtraKcal: extras.exerciseExtraKcal,
   });
 
   return {
@@ -143,4 +203,121 @@ export function menuSuggestions(kcal: number, proteinG: number): string[] {
     '그릭요거트 + 삶은 계란 2개 + 과일',
     '닭가슴살 샌드위치 + 아메리카노',
   ];
+}
+
+function daysBetween(a: string, b: string): number {
+  const ms = new Date(`${b}T00:00:00`).getTime() - new Date(`${a}T00:00:00`).getTime();
+  return Math.round(ms / 86400000);
+}
+
+export interface WeightView {
+  /** 최근 14일 체중 기록, 오래된 순 */
+  recent: WeightRecord[];
+  trend: WeightTrend;
+  /** 추세 문장. 하루 값으로 판단하지 않는다. */
+  summary: string;
+}
+
+/**
+ * 체중 추세 화면용 파생값. 기록 완성도는 최근 14일 중 끼니 2개 이상
+ * 기록한 날로 세고, 측정 간격은 실제 날짜 차이 평균을 쓴다.
+ */
+export function buildWeightView(
+  weights: WeightRecord[],
+  meals: MealRecord[],
+  dateKey: string,
+): WeightView {
+  const recent = weights
+    .filter((w) => daysBetween(w.dateKey, dateKey) >= 0 && daysBetween(w.dateKey, dateKey) < 14)
+    .sort((a, b) => a.dateKey.localeCompare(b.dateKey));
+
+  const mealsByDay = new Map<string, number>();
+  for (const meal of meals) {
+    if (daysBetween(meal.dateKey, dateKey) >= 0 && daysBetween(meal.dateKey, dateKey) < 14) {
+      mealsByDay.set(meal.dateKey, (mealsByDay.get(meal.dateKey) ?? 0) + 1);
+    }
+  }
+  const completeRecordDaysLast14 = [...mealsByDay.values()].filter((count) => count >= 2).length;
+
+  const intervalDays =
+    recent.length >= 2
+      ? Math.max(1, daysBetween(recent[0].dateKey, recent[recent.length - 1].dateKey) / (recent.length - 1))
+      : 1;
+
+  const trend = assessWeightTrend({
+    completeRecordDaysLast14,
+    weighInsLast14: recent.length,
+    weightsKg: recent.map((w) => w.weightKg),
+    intervalDays,
+  });
+
+  let summary: string;
+  if (recent.length < 4) {
+    summary = '체중 기록이 4개 이상 쌓이면 추세를 보여줘요. 하루 값은 수분으로 ±0.5kg 출렁이는 게 정상이에요.';
+  } else if (Math.abs(trend.trendKgPerWeek) < 0.1) {
+    summary = '최근 추세는 거의 그대로예요. 목표를 바꿀 신호는 아직 없어요.';
+  } else {
+    summary = `최근 추세는 주당 약 ${Math.abs(trend.trendKgPerWeek).toFixed(2)}kg ${
+      trend.trendKgPerWeek < 0 ? '줄어드는' : '늘어나는'
+    } 방향이에요.`;
+  }
+  if (!trend.eligible && recent.length >= 4) {
+    summary += ' 기록이 더 쌓이면 목표 칼로리 보정까지 이어져요.';
+  }
+
+  return { recent, trend, summary };
+}
+
+export interface RoutineItem {
+  regionLabel: string;
+  exercise: string;
+  prescription: string;
+}
+
+const REGION_EXERCISES: Record<BodyRegion, string[]> = {
+  leftArm: ['한 팔 덤벨 로우 (왼팔 먼저)', '덤벨 컬'],
+  rightArm: ['한 팔 덤벨 로우 (오른팔 먼저)', '덤벨 컬'],
+  trunk: ['데드버그', '플랭크'],
+  leftLeg: ['스플릿 스쿼트 (왼다리 먼저)', '레그 프레스'],
+  rightLeg: ['스플릿 스쿼트 (오른다리 먼저)', '레그 프레스'],
+};
+
+/**
+ * 약한 부위 기반 오늘 루틴. 무게는 단정하지 않고 보정 세트 기준으로
+ * 안내한다. 인바디 기록이 없으면 전신 기본 루틴을 준다.
+ */
+export function todayRoutine(inbody: InBodyRecord | null): { focus: ExerciseFocus | null; items: RoutineItem[] } {
+  if (!inbody) {
+    return {
+      focus: null,
+      items: [
+        { regionLabel: '전신', exercise: '스쿼트 또는 레그 프레스', prescription: '2세트 · 8~12회 · 2~3개 더 할 수 있을 때 멈추기' },
+        { regionLabel: '전신', exercise: '푸시업 또는 체스트 프레스', prescription: '2세트 · 8~12회 · 2~3개 더 할 수 있을 때 멈추기' },
+        { regionLabel: '전신', exercise: '랫풀다운 또는 밴드 로우', prescription: '2세트 · 8~12회 · 2~3개 더 할 수 있을 때 멈추기' },
+      ],
+    };
+  }
+  const focus = exerciseFocus(inbody.segmental);
+  const items: RoutineItem[] = [];
+  for (const weak of focus.weakRegions.slice(0, 3)) {
+    for (const exercise of REGION_EXERCISES[weak.region].slice(0, 1)) {
+      items.push({
+        regionLabel: `${weak.label} (표준의 ${weak.percentOfStandard}%)`,
+        exercise,
+        prescription: '3세트 · 8~12회 · 가볍게 시작해 2~3개 더 할 수 있을 때 멈추기',
+      });
+    }
+  }
+  if (items.length === 0) {
+    items.push(
+      { regionLabel: '전신', exercise: '스쿼트 또는 레그 프레스', prescription: '2세트 · 8~12회' },
+      { regionLabel: '전신', exercise: '랫풀다운 또는 밴드 로우', prescription: '2세트 · 8~12회' },
+    );
+  }
+  items.push({
+    regionLabel: '마무리',
+    exercise: '가볍게 걷기',
+    prescription: '10분 · 숨이 약간 찰 정도',
+  });
+  return { focus, items };
 }
