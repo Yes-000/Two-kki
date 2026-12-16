@@ -10,8 +10,9 @@
 
 - 기획: [docs/PLAN.md](docs/PLAN.md)
 - 구조: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- 구현된 것: 계산 엔진(`packages/domain`) — 프레임워크·DB를 모르는 순수
-  함수와 숫자 테스트. 앱 화면과 백엔드는 아직 없다.
+- 구현된 것: 계산 엔진(`packages/domain`)과 Expo 앱(`apps/mobile`) —
+  온보딩, 끼니 타임라인 홈, 수동 기록 시 다음 두 끼니 재계산,
+  AsyncStorage 로컬 저장. 사진 분석·백엔드는 아직 없다.
 
 ## 계산 엔진
 

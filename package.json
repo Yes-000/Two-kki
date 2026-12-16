@@ -1,1 +1,17 @@
-{"description":"먹은 것을 기록하면 다음 두 끼니의 값과 메뉴가 다시 계산되는 웰니스 앱","devDependencies":{"@types/node":"^24.0.0","typescript":"^5.7.0"},"name":"two-kki","private":true,"scripts":{"test":"node --test packages/domain/test/domain.test.ts","typecheck":"tsc --noEmit -p packages/domain/tsconfig.json"},"type":"module","version":"0.1.0"}
+{
+  "description": "먹은 것을 기록하면 다음 두 끼니의 값과 메뉴가 다시 계산되는 웰니스 앱",
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.7.0"
+  },
+  "name": "two-kki",
+  "private": true,
+  "scripts": {
+    "test": "node --test packages/domain/test/domain.test.ts",
+    "typecheck": "tsc --noEmit -p packages/domain/tsconfig.json",
+    "typecheck:mobile": "npm --prefix apps/mobile run typecheck",
+    "start:mobile": "npm --prefix apps/mobile run start"
+  },
+  "type": "module",
+  "version": "0.1.0"
+}
