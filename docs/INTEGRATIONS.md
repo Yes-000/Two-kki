@@ -23,12 +23,30 @@
 
 키는 코드에 넣지 않는다. 실행 환경변수로만 준다.
 
-```bash
-# 로컬/Expo 실행
-EXPO_PUBLIC_MFDS_API_KEY=발급받은인증키 npm --prefix apps/mobile run start
+**공개 웹 배포(Cloudflare Pages) — 프록시 방식 (권장)**
 
-# 웹 빌드 (Cloudflare Pages 배포본에 넣을 때)
-EXPO_PUBLIC_MFDS_API_KEY=발급받은인증키 npx --prefix apps/mobile expo export --platform web
+키를 웹 번들에 넣지 않는다. `apps/mobile/public/_worker.js`(Pages 고급
+모드 프록시)가 같은 오리진 `/api/mfds` 요청을 받아 서버 환경변수로
+식약처 API를 대신 호출하고, `_routes.json`이 그 경로만 워커로 보낸다.
+나머지 경로는 정적 자산으로 그대로 서빙된다.
+
+1. Cloudflare Pages 프로젝트 `two-kki` → Settings → Environment variables
+   → Production에 `MFDS_API_KEY` = 발급받은 인증키를 추가한다
+   (Encoding/Decoding 어느 쪽이든 된다).
+2. 키 없이 웹 빌드한다: `npx --prefix apps/mobile expo export --platform web`
+   (빌드 산출물 `dist/`에 `_worker.js`와 `_routes.json`이 포함된다).
+3. `tools/deploy-pages.py`로 배포한다. 스크립트가 `_worker.js`와
+   `_routes.json`을 정적 자산이 아닌 배포 폼 필드로 보낸다.
+
+앱은 번들에 키가 없으면 웹에서 `/api/mfds` 프록시를 먼저 시도하고,
+실패하면 내장 데이터로 폴백한다. 프록시는 `getFoodNtrCpntDbInq03`
+하나만 허용하고 검색어(`FOOD_NM_KR`) 외 파라미터는 고정값이라
+다른 주소로 우회할 수 없다.
+
+**로컬/Expo 실행 — 직접 호출**
+
+```bash
+EXPO_PUBLIC_MFDS_API_KEY=발급받은인증키 npm --prefix apps/mobile run start
 ```
 
 `apps/mobile/.env.example`에 변수 이름만 적어 뒀다. 실제 키가 든 `.env`
@@ -45,11 +63,11 @@ EXPO_PUBLIC_MFDS_API_KEY=발급받은인증키 npx --prefix apps/mobile expo exp
 
 ### 주의
 
-- `EXPO_PUBLIC_` 환경변수는 앱 번들에 그대로 들어간다. 개인 테스트와
-  본인만 쓰는 배포에서는 괜찮지만, 다른 사람에게 여는 실서비스에서는
-  키를 앱에 넣지 말고 `apps/api` 백엔드가 대신 호출하도록 바꿔야 한다.
-  공개 웹 배포본에 키를 넣으면 누구나 키를 꺼내 쓸 수 있고, 무료 한도를
-  소진하면 본인 검색까지 폴백으로 떨어진다.
+- `EXPO_PUBLIC_` 환경변수는 앱 번들에 그대로 들어간다. 공개 웹 배포본을
+  키로 빌드하면 누구나 키를 꺼내 쓸 수 있고, 무료 한도를 소진하면
+  본인 검색까지 폴백으로 떨어진다. 공개 배포는 위 프록시 방식
+  (`MFDS_API_KEY` 서버 환경변수)만 쓰고, `EXPO_PUBLIC_MFDS_API_KEY`는
+  로컬 실행에만 쓴다.
 - 응답 필드 매핑(AMT_NUM1 열량, 3 단백질, 4 지방, 6 탄수화물, 13 나트륨,
   SERVING_SIZE 기준량, Z10500 식품중량)은 공공데이터 표준데이터 항목 순서와
   실제 응답 사례로 맞췄고 목(mock) 테스트로 고정했다. 실제 키로 첫 호출할 때

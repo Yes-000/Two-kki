@@ -14,7 +14,10 @@ import {
  * 결과를 만들지 않는다. 키를 넣는 방법은 docs/INTEGRATIONS.md 참고.
  *
  * 주의: EXPO_PUBLIC_ 접두사 환경변수는 앱 번들에 그대로 들어간다.
- * 실서비스에서는 키를 앱에 넣지 말고 apps/api 백엔드를 거쳐 호출해야 한다.
+ * 공개 웹 배포에서는 키를 번들에 넣지 말고, Pages 프록시
+ * (apps/mobile/public/_worker.js)가 서버 환경변수 MFDS_API_KEY로
+ * 대신 호출하게 한다. 키가 없을 때 웹에서는 같은 오리진 프록시를
+ * 먼저 시도하고, 실패하면 내장 데이터로 폴백한다.
  */
 
 export interface FoodSearchResult {
@@ -50,42 +53,69 @@ const MFDS_ENDPOINT =
  * 키 발급 절차는 docs/INTEGRATIONS.md 참고.
  *
  * 동작 원칙:
- * - 키가 없으면 내장 데이터(로컬 추정치)로 검색한다.
- * - 키가 있어도 호출 실패·시간 초과·0건이면 내장 데이터로 폴백하고,
- *   그 사실을 notice로 화면에 알린다. 검색이 끊겨 기록이 막히면 안 된다.
+ * - 키가 있으면 식약처 API를 직접 호출한다(로컬/개인 테스트용).
+ * - 키가 없고 웹이면 같은 오리진 프록시(/api/mfds)를 호출한다.
+ *   프록시가 서버 환경변수 MFDS_API_KEY로 대신 호출하므로 키가
+ *   공개 번들에 들어가지 않는다.
+ * - 호출 실패·시간 초과·0건이면 내장 데이터로 폴백하고, 그 사실을
+ *   notice로 화면에 알린다. 검색이 끊겨 기록이 막히면 안 된다.
  * - 같은 검색어는 세션 캐시로 재사용해 무료 한도와 응답 시간을 아낀다.
  * - 응답 변환(기준량→1회 제공량 환산 등)은 도메인 parseMfdsResponse가 한다.
  */
+export interface MfdsAdapterOptions {
+  /**
+   * 프록시 경로. 기본값은 웹(http/https)에서만 '/api/mfds'이고,
+   * 네이티브에서는 프록시가 없어 null이다. 테스트에서 주입할 수 있다.
+   */
+  proxyUrl?: string | null;
+}
+
+function defaultProxyUrl(): string | null {
+  const protocol = (globalThis as { location?: { protocol?: string } })
+    .location?.protocol;
+  return protocol === 'http:' || protocol === 'https:' ? '/api/mfds' : null;
+}
+
 export function createMfdsFoodDatabase(
   apiKey: string | undefined,
   fetchFn: typeof fetch = fetch,
+  options: MfdsAdapterOptions = {},
 ): FoodDatabaseAdapter {
+  const proxyUrl = options.proxyUrl === undefined ? defaultProxyUrl() : options.proxyUrl;
   const cache = new Map<string, FoodSearchResult>();
   return {
     name: '식약처 식품영양성분DB',
-    configured: Boolean(apiKey),
+    configured: Boolean(apiKey || proxyUrl),
     async search(query) {
-      if (!apiKey) return localFoodDatabase.search(query);
+      if (!apiKey && !proxyUrl) return localFoodDatabase.search(query);
       // 공백이 들어가면 식약처 검색이 0건이 된다.
       const keyword = query.replace(/\s+/g, '');
       const cached = cache.get(keyword);
       if (cached) return cached;
       try {
-        // 포털이 주는 Encoding 키를 그대로 넣어도, Decoding 키를 넣어도 되게 한다.
-        let key = apiKey;
-        try { key = decodeURIComponent(apiKey); } catch { /* 원본 사용 */ }
-        const params = new URLSearchParams({
-          serviceKey: key,
-          pageNo: '1',
-          numOfRows: '30',
-          type: 'json',
-          FOOD_NM_KR: keyword,
-        });
+        let requestUrl: string;
+        if (apiKey) {
+          // 포털이 주는 Encoding 키를 그대로 넣어도, Decoding 키를 넣어도 되게 한다.
+          let key = apiKey;
+          try { key = decodeURIComponent(apiKey); } catch { /* 원본 사용 */ }
+          const params = new URLSearchParams({
+            serviceKey: key,
+            pageNo: '1',
+            numOfRows: '30',
+            type: 'json',
+            FOOD_NM_KR: keyword,
+          });
+          requestUrl = `${MFDS_ENDPOINT}?${params.toString()}`;
+        } else {
+          // 프록시에는 검색어만 보낸다. 키는 서버 환경변수에만 있다.
+          const params = new URLSearchParams({ FOOD_NM_KR: keyword });
+          requestUrl = `${proxyUrl}?${params.toString()}`;
+        }
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 5000);
         let response: Response;
         try {
-          response = await fetchFn(`${MFDS_ENDPOINT}?${params.toString()}`, {
+          response = await fetchFn(requestUrl, {
             signal: controller.signal,
           });
         } finally {

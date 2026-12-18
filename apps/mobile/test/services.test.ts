@@ -36,3 +36,31 @@ test('호출 실패하면 로컬 폴백 + 안내', async () => {
   assert.ok(r.notice?.includes('연결하지 못해'));
   assert.ok(r.items.length > 0);
 });
+
+test('키 없고 프록시 있으면 프록시로 검색, 키는 안 보냄', async () => {
+  let seenUrl = '';
+  const fakeFetch = async (url: string) => { seenUrl = url; return { ok:true, json: async () => mockBody }; };
+  const db = createMfdsFoodDatabase(undefined, fakeFetch as any, { proxyUrl: '/api/mfds' });
+  const r = await db.search('김치 찌개');
+  assert.equal(r.source, 'mfds');
+  assert.equal(r.items[0].kcal, 244);
+  assert.ok(seenUrl.startsWith('/api/mfds?'));
+  assert.ok(!seenUrl.includes('serviceKey'));
+});
+
+test('프록시 실패하면 로컬 폴백 + 안내', async () => {
+  const fakeFetch = async () => ({ ok:false, status:503, json: async () => ({}) });
+  const db = createMfdsFoodDatabase(undefined, fakeFetch as any, { proxyUrl: '/api/mfds' });
+  const r = await db.search('김치찌개');
+  assert.equal(r.source, 'local');
+  assert.ok(r.notice?.includes('연결하지 못해'));
+});
+
+test('키도 프록시도 없으면 로컬만', async () => {
+  let calls = 0;
+  const fakeFetch = async () => { calls++; return { ok:true, json: async () => mockBody }; };
+  const db = createMfdsFoodDatabase(undefined, fakeFetch as any, { proxyUrl: null });
+  const r = await db.search('김치찌개');
+  assert.equal(r.source, 'local');
+  assert.equal(calls, 0);
+});
