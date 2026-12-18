@@ -2,7 +2,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as ImagePicker from 'expo-image-picker';
 import { StatusBar } from 'expo-status-bar';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Image, Platform, Pressable, ScrollView, Share, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Image, Modal, Platform, Pressable, ScrollView, Share, StyleSheet, Text, TextInput, View } from 'react-native';
 import {
   convertNutritionLabel,
   scaleFood,
@@ -11,7 +11,7 @@ import {
   type FoodItem,
   type Goal,
   type Sex,
-} from '../../packages/domain/src/index';
+} from '../../packages/domain/src/index.ts';
 import {
   foodDatabase,
   inBodyOcr,
@@ -22,6 +22,9 @@ import {
 import {
   buildDayView,
   buildExportPayload,
+  MEAL_SITUATIONS,
+  missingMealLabels,
+  sourceReliability,
   HEALTH_CONSENT_VERSION,
   buildWeightView,
   leanBodyMassOf,
@@ -34,6 +37,7 @@ import {
   type InBodyRecord,
   type MealLabel,
   type MealRecord,
+  type MealSituation,
   type Portion,
   type Profile,
   type WeightRecord,
@@ -43,6 +47,7 @@ const STORAGE_KEY = 'two-kki:v1';
 const COLORS = {
   bg: '#FAF7F2', surface: '#FFFFFF', ink: '#23201B', sub: '#6E675C',
   line: '#E3DCD0', green: '#315C46', greenSoft: '#E7EFE8', orange: '#C75B2B',
+  amber: '#B7791F', amberSoft: '#FBF3DF', graySoft: '#F1EEE7',
 };
 const ACTIVITY_OPTIONS: Array<{ value: ActivityLevel; label: string }> = [
   { value: 'sedentary', label: '주로 앉아서' },
@@ -81,6 +86,9 @@ interface StoredState {
   draftPhotoUri?: string | null;
   draftInbodyPhotoUri?: string | null;
   consent?: HealthConsent | null;
+  hideKcal?: boolean;
+  skippedMeals?: Array<{ dateKey: string; label: MealLabel }>;
+  prevRanges?: Record<string, { min: number; max: number }>;
 }
 
 function Chips<T extends string>({ options, value, onChange }: {
@@ -178,6 +186,13 @@ export default function App() {
   const [draftInbodyPhotoUri, setDraftInbodyPhotoUri] = useState<string | null>(null);
   const [exportText, setExportText] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [sheetOpen, setSheetOpen] = useState(false);
+  const [hideKcal, setHideKcal] = useState(false);
+  const [skippedMeals, setSkippedMeals] = useState<Array<{ dateKey: string; label: MealLabel }>>([]);
+  const [snoozedMissing, setSnoozedMissing] = useState<string[]>([]);
+  const [prevRanges, setPrevRanges] = useState<Record<string, { min: number; max: number }>>({});
+  const [situation, setSituation] = useState<MealSituation>('집밥');
+  const [showOnboardingDetails, setShowOnboardingDetails] = useState(false);
 
   useEffect(() => {
     AsyncStorage.getItem(STORAGE_KEY)
@@ -192,6 +207,9 @@ export default function App() {
           setDraftPhotoUri(stored.draftPhotoUri ?? null);
           setDraftInbodyPhotoUri(stored.draftInbodyPhotoUri ?? null);
           setConsent(stored.consent ?? null);
+          setHideKcal(stored.hideKcal ?? false);
+          setSkippedMeals(stored.skippedMeals ?? []);
+          setPrevRanges(stored.prevRanges ?? {});
         }
       })
       .catch(() => undefined)
@@ -202,10 +220,10 @@ export default function App() {
     if (!loaded) return;
     const stored: StoredState = {
       profile, records, weights, inbodies, exercises, draftPhotoUri,
-      draftInbodyPhotoUri, consent,
+      draftInbodyPhotoUri, consent, hideKcal, skippedMeals, prevRanges,
     };
     AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(stored)).catch(() => undefined);
-  }, [loaded, profile, records, weights, inbodies, exercises, draftPhotoUri, draftInbodyPhotoUri, consent]);
+  }, [loaded, profile, records, weights, inbodies, exercises, draftPhotoUri, draftInbodyPhotoUri, consent, hideKcal, skippedMeals, prevRanges]);
 
   useEffect(() => () => {
     if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
@@ -229,9 +247,10 @@ export default function App() {
       ? buildDayView(profile, records, dateKey, {
           leanBodyMassKg: latestInbody ? leanBodyMassOf(latestInbody) : undefined,
           exerciseExtraKcal: todayExerciseKcal,
+          skippedLabels: skippedMeals.filter((x) => x.dateKey === dateKey).map((x) => x.label),
         })
       : null),
-    [profile, records, dateKey, latestInbody, todayExerciseKcal],
+    [profile, records, dateKey, latestInbody, todayExerciseKcal, skippedMeals],
   );
   const weightView = useMemo(
     () => buildWeightView(weights, records, dateKey),
@@ -287,7 +306,7 @@ export default function App() {
     if (!profile) return;
     setSex(profile.sex); setAge(String(profile.ageYears)); setHeight(String(profile.heightCm));
     setWeight(String(profile.weightKg)); setActivity(profile.activityLevel); setGoal(profile.goal);
-    setResistance(profile.resistanceTraining); setEditingProfile(true);
+    setResistance(profile.resistanceTraining); setShowOnboardingDetails(true); setEditingProfile(true);
   };
 
   const pickPhoto = async (fromCamera: boolean, target: 'meal' | 'inbody' = 'meal') => {
@@ -332,6 +351,12 @@ export default function App() {
     carbsG?: number; fatG?: number; sodiumMg?: number; source?: string;
   }) => {
     const now = Date.now();
+    if (view) {
+      setPrevRanges(Object.fromEntries(
+        view.plan.meals.map((m) => [m.id, { min: m.kcalRange.min, max: m.kcalRange.max }]),
+      ));
+    }
+    setSheetOpen(false);
     setFormError('');
     setRecords((prev) => [...prev, {
       // 원탭 기록은 연타가 쉬워 같은 밀리초 id 충돌을 피한다.
@@ -592,6 +617,9 @@ export default function App() {
     setDraftPhotoUri(null);
     setDraftInbodyPhotoUri(null);
     setConsent(null);
+    setHideKcal(false);
+    setSkippedMeals([]);
+    setPrevRanges({});
     setExportText('');
     setConfirmDelete(false);
     setTab('오늘');
@@ -646,13 +674,23 @@ export default function App() {
           <NumberField label="키" value={height} onChange={setHeight} suffix="cm" />
           <NumberField label="몸무게" value={weight} onChange={setWeight} suffix="kg" />
         </View>
-        <Text style={styles.sectionLabel}>평소 활동량</Text>
-        <Chips options={ACTIVITY_OPTIONS} value={activity} onChange={setActivity} />
-        <Text style={styles.sectionLabel}>목표</Text>
-        <Chips options={GOAL_OPTIONS} value={goal} onChange={setGoal} />
-        <Text style={styles.sectionLabel}>근력운동을 하나요?</Text>
-        <Chips options={[{ value: 'yes', label: '해요' }, { value: 'no', label: '안 해요' }]}
-          value={resistance ? 'yes' : 'no'} onChange={(v) => setResistance(v === 'yes')} />
+        {!showOnboardingDetails ? (
+          <Pressable accessibilityRole="button" onPress={() => setShowOnboardingDetails(true)}
+            style={styles.secondaryButtonWide}>
+            <Text style={styles.secondaryButtonText}>활동량·목표 자세히 정하기 (나중에 해도 돼요)</Text>
+          </Pressable>
+        ) : (
+          <View>
+            <Text style={styles.sectionLabel}>평소 활동량</Text>
+            <Chips options={ACTIVITY_OPTIONS} value={activity} onChange={setActivity} />
+            <Text style={styles.sectionLabel}>목표</Text>
+            <Chips options={GOAL_OPTIONS} value={goal} onChange={setGoal} />
+            <Text style={styles.sectionLabel}>근력운동을 하나요?</Text>
+            <Chips options={[{ value: 'yes', label: '해요' }, { value: 'no', label: '안 해요' }]}
+              value={resistance ? 'yes' : 'no'} onChange={(v) => setResistance(v === 'yes')} />
+          </View>
+        )}
+        <Text style={styles.footnote}>기본값은 가볍게 움직여요 · 감량이에요. 첫 기록 뒤 내 정보에서 바꿀 수 있어요.</Text>
         {formError ? <Text style={styles.error}>{formError}</Text> : null}
         <Pressable accessibilityRole="button" onPress={saveProfile} style={styles.primaryButton}>
           <Text style={styles.primaryButtonText}>하루 목표 계산하기</Text>
@@ -662,6 +700,19 @@ export default function App() {
     );
   }
 
+  const kcalText = (n: number) => (hideKcal ? '•••' : n.toLocaleString());
+  const rangeText = (min: number, max: number) =>
+    (hideKcal ? '양은 메뉴를 참고해요' : `${min.toLocaleString()}–${max.toLocaleString()}kcal`);
+  const openSheet = (mode: RecordMode = '검색', label?: MealLabel) => {
+    if (label) setMealLabel(label);
+    setRecordMode(mode);
+    setFormError('');
+    setSheetOpen(true);
+  };
+  const missingMeals = missingMealLabels(
+    records, dateKey, new Date().getHours(),
+    skippedMeals.filter((x) => x.dateKey === dateKey).map((x) => x.label),
+  ).filter((label) => !snoozedMissing.includes(`${dateKey}-${label}`));
   const portionPreview = Number(mealKcal) > 0
     ? Math.round(Number(mealKcal) * PORTION_FACTOR[portion])
     : null;
@@ -684,267 +735,404 @@ export default function App() {
           <View>
             <Text style={styles.title}>오늘의 끼니</Text>
             {view ? (
-              <Text style={styles.sub}>
-                하루 목표 약 {view.targetKcal.toLocaleString()}kcal · 단백질 {view.proteinG}g
-                {view.floorApplied ? ' (안전 하한 적용)' : ''} · 지금까지 {view.consumedKcal.toLocaleString()}kcal · 단백질 {view.consumedProteinG}g
-                {todayExerciseKcal > 0 ? ` · 운동 반영 +${view.plan.exerciseCreditKcal}kcal` : ''}
-              </Text>
+              <View style={styles.summaryCard}>
+                <View style={styles.summaryRow}>
+                  <Text style={styles.summaryLabel}>하루 목표까지</Text>
+                  <Text style={styles.summaryValue}>
+                    {hideKcal
+                      ? `단백질 ${view.consumedProteinG}/${view.proteinG}g`
+                      : `${view.consumedKcal.toLocaleString()} / ${view.targetKcal.toLocaleString()}kcal`}
+                  </Text>
+                </View>
+                <View style={styles.progressTrack}>
+                  <View style={[styles.progressFill, {
+                    width: `${Math.min(100, view.targetKcal > 0 ? (view.consumedKcal / view.targetKcal) * 100 : 0)}%`,
+                  }]} />
+                </View>
+                <Text style={styles.footnote}>
+                  단백질 {view.consumedProteinG}/{view.proteinG}g
+                  {view.floorApplied ? ' · 안전 하한 적용' : ''}
+                  {todayExerciseKcal > 0 ? ` · 운동 반영 +${view.plan.exerciseCreditKcal}kcal` : ''}
+                  {' · '}간식 예약 {kcalText(view.plan.snackReserveKcal)}kcal
+                </Text>
+              </View>
             ) : null}
 
-            <View style={styles.timeline}>
-              {todayRecords.length === 0 ? (
-                <Text style={styles.empty}>아직 오늘 기록이 없어요. 첫 끼니를 기록하면 다음 두 끼니가 계산돼요.</Text>
-              ) : todayRecords.map((record) => (
-                <View key={record.id} style={styles.recordRow}>
-                  {record.photoUri ? (
-                    <Image source={{ uri: record.photoUri }} style={styles.thumb}
-                      accessibilityLabel={`${record.name} 사진`} />
-                  ) : (
-                    <View style={styles.dot} />
-                  )}
-                  <View style={styles.recordBody}>
-                    <Text style={styles.recordTitle}>{record.label} · {record.name}</Text>
-                    <Text style={styles.sub}>
-                      {record.kcal.toLocaleString()}kcal · 단백질 {record.proteinG}g
-                      {record.portion ? ` · ${record.portion} 양` : ''}
-                      {record.source ? ` · ${record.source}` : ''}
-                    </Text>
-                  </View>
-                  <Pressable accessibilityRole="button" accessibilityLabel={`${record.name} 기록 삭제`}
-                    onPress={() => setRecords((prev) => prev.filter((r) => r.id !== record.id))}
-                    style={styles.textButton}>
-                    <Text style={styles.deleteLabel}>삭제</Text>
+            {missingMeals.map((label) => (
+              <View key={label} style={styles.missingCard}>
+                <Text style={styles.cardTitle}>{label} 기록이 없어요</Text>
+                <Text style={styles.sub}>0으로 계산하지 않았어요. 어떻게 할까요?</Text>
+                <View style={styles.missingRow}>
+                  <Pressable accessibilityRole="button" style={styles.missingButton}
+                    onPress={() => openSheet('검색', label)}>
+                    <Text style={styles.missingButtonText}>먹었어요</Text>
+                  </Pressable>
+                  <Pressable accessibilityRole="button" style={styles.missingButton}
+                    onPress={() => setSkippedMeals((prev) => [...prev, { dateKey, label }])}>
+                    <Text style={styles.missingButtonText}>안 먹었어요</Text>
+                  </Pressable>
+                  <Pressable accessibilityRole="button" style={styles.missingButton}
+                    onPress={() => setSnoozedMissing((prev) => [...prev, `${dateKey}-${label}`])}>
+                    <Text style={styles.missingButtonText}>아직이에요</Text>
                   </Pressable>
                 </View>
-              ))}
-            </View>
-
-            {todayRecords.length > 0 ? (
-              <Text style={styles.recalcNote}>이 기록을 반영해 다음 두 끼니를 다시 계산했어요.</Text>
-            ) : null}
-
-            {view?.plan.meals.map((meal, index) => (
-              <View key={meal.id} style={[styles.card, index === 0 && styles.cardPrimary]}>
-                <Text style={styles.cardLabel}>{index === 0 ? '다음 끼니' : '그다음 끼니'}</Text>
-                <Text style={styles.cardTitle}>{meal.label}</Text>
-                <Text style={styles.cardKcal}>
-                  약 {meal.kcalRange.min.toLocaleString()}–{meal.kcalRange.max.toLocaleString()}kcal
-                  <Text style={styles.cardProtein}> · 단백질 {meal.proteinG}g</Text>
-                </Text>
-                <Text style={styles.sub}>
-                  {meal.deltaKcal !== 0
-                    ? `평소보다 ${Math.abs(meal.deltaKcal)}kcal ${meal.deltaKcal < 0 ? '가볍게' : '넉넉하게'} 잡았어요. 끼니 자체는 그대로 있어요.`
-                    : '평소 범위로 잡았어요.'}
-                </Text>
-                {menuSuggestions(meal.kcal, meal.proteinG).map((menu) => (
-                  <Text key={menu} style={styles.menu}>· {menu}</Text>
-                ))}
               </View>
             ))}
 
+            {todayRecords.length === 0 ? (
+              <View style={styles.emptyCard}>
+                <Text style={styles.cardTitle}>첫 끼니를 기록해 보세요</Text>
+                <Text style={styles.sub}>기록하면 다음 두 끼니의 값과 메뉴가 바로 다시 계산돼요.</Text>
+                <View style={styles.missingRow}>
+                  <Pressable accessibilityRole="button" style={styles.missingButton}
+                    onPress={() => openSheet('사진')}>
+                    <Text style={styles.missingButtonText}>사진으로</Text>
+                  </Pressable>
+                  <Pressable accessibilityRole="button" style={styles.missingButton}
+                    onPress={() => openSheet('검색')}>
+                    <Text style={styles.missingButtonText}>검색으로</Text>
+                  </Pressable>
+                  <Pressable accessibilityRole="button" style={styles.missingButton}
+                    onPress={() => openSheet('직접 입력')}>
+                    <Text style={styles.missingButtonText}>직접 입력</Text>
+                  </Pressable>
+                </View>
+              </View>
+            ) : (
+              <View style={styles.timeline}>
+                {todayRecords.map((record) => {
+                  const reliability = sourceReliability(record.source);
+                  return (
+                    <View key={record.id} style={styles.recordRow}>
+                      {record.photoUri ? (
+                        <Image source={{ uri: record.photoUri }} style={styles.thumb}
+                          accessibilityLabel={`${record.name} 사진`} />
+                      ) : (
+                        <View style={styles.doneBadge}><Text style={styles.doneBadgeText}>✓</Text></View>
+                      )}
+                      <View style={styles.recordBody}>
+                        <Text style={styles.recordTitle}>{record.label} · {record.name}</Text>
+                        <Text style={styles.sub}>
+                          {kcalText(record.kcal)}kcal · 단백질 {record.proteinG}g
+                          {record.portion ? ` · ${record.portion} 양` : ''}
+                        </Text>
+                        <Text style={styles.reliability}>{reliability.label} · {reliability.detail}</Text>
+                      </View>
+                      <Pressable accessibilityRole="button" accessibilityLabel={`${record.name} 기록 삭제`}
+                        onPress={() => setRecords((prev) => prev.filter((r) => r.id !== record.id))}
+                        style={styles.textButton}>
+                        <Text style={styles.deleteLabel}>삭제</Text>
+                      </Pressable>
+                    </View>
+                  );
+                })}
+                <Text style={styles.recalcNote}>이 기록을 반영해 다음 두 끼니를 다시 계산했어요.</Text>
+              </View>
+            )}
+
+            {view?.plan.meals.map((meal, index) => {
+              const prev = prevRanges[meal.id];
+              const changed = prev && (prev.min !== meal.kcalRange.min || prev.max !== meal.kcalRange.max);
+              if (index === 0) {
+                return (
+                  <View key={meal.id} style={styles.heroCard}>
+                    <Text style={styles.heroLabel}>다음 끼니 · {meal.label}</Text>
+                    <Text style={styles.heroRange}>{rangeText(meal.kcalRange.min, meal.kcalRange.max)}</Text>
+                    <Text style={styles.heroProtein}>단백질 {meal.proteinG}g 채우기</Text>
+                    {changed && !hideKcal ? (
+                      <Text style={[styles.changeNote, { color: '#FFD98A' }]}>
+                        기록 전 {prev.min.toLocaleString()}–{prev.max.toLocaleString()}kcal
+                        {' → '}지금 {meal.kcalRange.min.toLocaleString()}–{meal.kcalRange.max.toLocaleString()}kcal
+                      </Text>
+                    ) : null}
+                    <Text style={[styles.sub, { color: '#E4EFE6' }]}>
+                      {meal.deltaKcal !== 0
+                        ? `평소보다 ${Math.abs(meal.deltaKcal)}kcal ${meal.deltaKcal < 0 ? '가볍게' : '넉넉하게'} 잡았어요. 끼니 자체는 그대로 있어요.`
+                        : '평소 범위로 잡았어요.'}
+                    </Text>
+                    <View style={{ height: 10 }} />
+                    <View style={styles.chipRow}>
+                      {MEAL_SITUATIONS.map((value) => {
+                        const selected = situation === value;
+                        return (
+                          <Pressable key={value} accessibilityRole="button"
+                            accessibilityState={{ selected }} onPress={() => setSituation(value)}
+                            style={[styles.heroChip, selected && styles.heroChipSelected]}>
+                            <Text style={[styles.heroChipText, selected && styles.heroChipTextSelected]}>{value}</Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                    {menuSuggestions(meal.kcal, meal.proteinG, situation).map((menu) => (
+                      <Text key={menu} style={[styles.menu, { color: '#FFFFFF' }]}>· {menu}</Text>
+                    ))}
+                  </View>
+                );
+              }
+              return (
+                <View key={meal.id} style={styles.tentativeCard}>
+                  <Text style={styles.tentativeLabel}>그다음 끼니 · {meal.label} · 잠정</Text>
+                  <Text style={styles.tentativeRange}>{rangeText(meal.kcalRange.min, meal.kcalRange.max)}</Text>
+                  <Text style={styles.sub}>단백질 {meal.proteinG}g · 앞 끼니를 기록하면 다시 계산돼요.</Text>
+                  {changed && !hideKcal ? (
+                    <Text style={styles.changeNote}>
+                      기록 전 {prev.min.toLocaleString()}–{prev.max.toLocaleString()}kcal
+                      {' → '}지금 {meal.kcalRange.min.toLocaleString()}–{meal.kcalRange.max.toLocaleString()}kcal
+                    </Text>
+                  ) : null}
+                  {menuSuggestions(meal.kcal, meal.proteinG, situation).slice(0, 1).map((menu) => (
+                    <Text key={menu} style={styles.menu}>· {menu}</Text>
+                  ))}
+                </View>
+              );
+            })}
+
             {view ? (
               <Text style={styles.footnote}>
-                간식 예약 {view.plan.snackReserveKcal}kcal
-                {view.plan.snackSuggestionKcal > 0
-                  ? ` · 오늘은 간식으로 ${view.plan.snackSuggestionKcal}kcal 정도 더 먹어도 괜찮아요` : ''}
-                {'\n'}기초대사량 추정 약 {view.bmrKcal.toLocaleString()}kcal
-                {latestInbody ? ' (인바디 제지방량 기준)' : ''} · 유지 칼로리 추정 약 {view.maintenanceKcal.toLocaleString()}kcal. 추정값이라 기록이 쌓이면 조정돼요.
+                {view.plan.snackSuggestionKcal > 0 && !hideKcal
+                  ? `오늘은 간식으로 ${view.plan.snackSuggestionKcal}kcal 정도 더 먹어도 괜찮아요. `
+                  : ''}
+                기초대사량 추정 약 {kcalText(view.bmrKcal)}kcal
+                {latestInbody ? ' (인바디 제지방량 기준)' : ''} · 유지 칼로리 추정 약 {kcalText(view.maintenanceKcal)}kcal.
+                추정값이라 기록이 쌓이면 조정돼요.
               </Text>
             ) : null}
+          </View>
+        ) : null}
 
-            <Text style={styles.sectionLabel}>끼니 기록하기</Text>
-            <Chips options={MEAL_LABELS.map((label) => ({ value: label, label }))}
-              value={mealLabel} onChange={setMealLabel} />
-            <View style={{ height: 10 }} />
-            <Chips options={RECORD_MODES.map((mode) => ({ value: mode, label: mode }))}
-              value={recordMode} onChange={setRecordMode} />
+        <Modal visible={sheetOpen} animationType="slide" transparent
+          onRequestClose={() => setSheetOpen(false)}>
+          <View style={styles.sheetBackdrop}>
+            <Pressable accessibilityRole="button" accessibilityLabel="기록 닫기"
+              style={styles.sheetBackdropTouch} onPress={() => setSheetOpen(false)} />
+            <View style={styles.sheet}>
+              <ScrollView contentContainerStyle={styles.sheetContent} keyboardShouldPersistTaps="handled">
+                <View style={styles.sheetHandle} />
+                <View style={styles.headerRow}>
+                  <Text style={styles.sheetTitle}>끼니 기록하기</Text>
+                  <Pressable accessibilityRole="button" onPress={() => setSheetOpen(false)} style={styles.textButton}>
+                    <Text style={styles.textButtonLabel}>닫기</Text>
+                  </Pressable>
+                </View>
+                <Chips options={MEAL_LABELS.map((label) => ({ value: label, label }))}
+                  value={mealLabel} onChange={setMealLabel} />
 
-            {recordMode === '검색' ? (
-              <View>
-                <TextInput value={searchQuery} onChangeText={runSearch}
-                  placeholder="음식 이름 검색 (예: 김치찌개, 김밥, 닭가슴살)"
-                  placeholderTextColor={COLORS.sub}
-                  style={styles.textInput} accessibilityLabel="음식 검색" />
-                {searchSource ? <Text style={styles.footnote}>{searchSource}</Text> : null}
-                {searchQuery.trim() === '' ? (
+                {frequentFoods.length > 0 ? (
                   <View>
-                    {frequentFoods.length > 0 ? (
-                      <View>
-                        <Text style={styles.sub}>
-                          자주 먹는 음식 · 누르면 지난번 값 그대로 {mealLabel}으로 바로 기록돼요
-                        </Text>
-                        <View style={styles.chipRow}>
-                          {frequentFoods.map(({ latest }) => (
-                            <Pressable key={latest.name} accessibilityRole="button"
-                              accessibilityLabel={`${latest.name} ${mealLabel}으로 바로 기록`}
-                              onPress={() => recordFrequent(latest)}
-                              style={[styles.chip, styles.chipQuickRecord]}>
-                              <Text style={[styles.chipText, styles.chipQuickRecordText]}>
-                                {latest.name} {latest.kcal.toLocaleString()}kcal
-                                {latest.portion && latest.portion !== '보통' ? ` · ${latest.portion} 양` : ''}
-                              </Text>
-                            </Pressable>
-                          ))}
-                        </View>
-                      </View>
-                    ) : null}
-                    <Text style={styles.sub}>빠른 선택</Text>
+                    <Text style={styles.sectionLabel}>자주 먹는 음식 · 한 번 누르면 바로 기록</Text>
                     <View style={styles.chipRow}>
-                      {QUICK_FOODS.map((food) => (
-                        <Pressable key={food.id} accessibilityRole="button"
-                          accessibilityLabel={`${food.name} 선택`}
-                          onPress={() => selectFood(food)} style={styles.chip}>
-                          <Text style={styles.chipText}>{food.name} {food.kcal}kcal</Text>
+                      {frequentFoods.map(({ latest }) => (
+                        <Pressable key={latest.name} accessibilityRole="button"
+                          accessibilityLabel={`${latest.name} ${mealLabel}으로 바로 기록`}
+                          onPress={() => recordFrequent(latest)}
+                          style={[styles.chip, styles.chipQuickRecord]}>
+                          <Text style={[styles.chipText, styles.chipQuickRecordText]}>
+                            {latest.name} {kcalText(latest.kcal)}kcal
+                            {latest.portion && latest.portion !== '보통' ? ` · ${latest.portion} 양` : ''}
+                          </Text>
                         </Pressable>
                       ))}
                     </View>
                   </View>
                 ) : null}
-                {searchResults.map((food) => {
-                  const lastPortion = lastPortionFor(food.name);
-                  return (
-                    <View key={food.id} style={styles.recordRow}>
-                      <Pressable accessibilityRole="button"
-                        accessibilityLabel={`${food.name} 선택`}
-                        onPress={() => selectFood(food)} style={styles.recordBody}>
-                        <Text style={styles.recordTitle}>{food.name}</Text>
-                        <Text style={styles.sub}>
-                          {food.servingLabel} · {food.kcal.toLocaleString()}kcal · 단백질 {food.proteinG}g
-                          {' '}· 탄수화물 {food.carbsG}g · 지방 {food.fatG}g
-                          {food.sodiumMg !== undefined ? ` · 나트륨 ${food.sodiumMg.toLocaleString()}mg` : ''}
-                          {lastPortion && lastPortion !== '보통'
-                            ? ` · 바로 기록은 지난번 ${lastPortion} 양으로 해요` : ''}
-                        </Text>
+
+                <Text style={styles.sectionLabel}>기록 방법</Text>
+                <Chips options={RECORD_MODES.map((mode) => ({ value: mode, label: mode }))}
+                  value={recordMode} onChange={setRecordMode} />
+
+                {recordMode === '검색' ? (
+                  <View>
+                    <TextInput value={searchQuery} onChangeText={runSearch}
+                      placeholder="음식 이름 검색 (예: 김치찌개, 김밥, 닭가슴살)"
+                      placeholderTextColor={COLORS.sub}
+                      style={styles.textInput} accessibilityLabel="음식 검색" />
+                    {searchSource ? <Text style={styles.footnote}>{searchSource}</Text> : null}
+                    {searchQuery.trim() === '' ? (
+                      <View>
+                        <Text style={styles.sectionLabel}>빠른 선택</Text>
+                        <View style={styles.chipRow}>
+                          {QUICK_FOODS.map((food) => (
+                            <Pressable key={food.id} accessibilityRole="button"
+                              accessibilityLabel={`${food.name} 선택`}
+                              onPress={() => selectFood(food)} style={styles.chip}>
+                              <Text style={styles.chipText}>{food.name} {kcalText(food.kcal)}kcal</Text>
+                            </Pressable>
+                          ))}
+                        </View>
+                      </View>
+                    ) : null}
+                    {searchResults.map((food) => {
+                      const lastPortion = lastPortionFor(food.name);
+                      const reliability = sourceReliability(food.source);
+                      return (
+                        <View key={food.id} style={styles.recordRow}>
+                          <Pressable accessibilityRole="button"
+                            accessibilityLabel={`${food.name} 선택`}
+                            onPress={() => selectFood(food)} style={styles.recordBody}>
+                            <Text style={styles.recordTitle}>{food.name}</Text>
+                            <Text style={styles.sub}>
+                              {food.servingLabel} · {kcalText(food.kcal)}kcal · 단백질 {food.proteinG}g
+                              {lastPortion && lastPortion !== '보통'
+                                ? ` · 바로 기록은 지난번 ${lastPortion} 양` : ''}
+                            </Text>
+                            <Text style={styles.reliability}>{reliability.label} · {reliability.detail}</Text>
+                          </Pressable>
+                          <Pressable accessibilityRole="button"
+                            accessibilityLabel={`${food.name} 선택`}
+                            onPress={() => selectFood(food)} style={styles.textButton}>
+                            <Text style={styles.textButtonLabel}>선택</Text>
+                          </Pressable>
+                          <Pressable accessibilityRole="button"
+                            accessibilityLabel={`${food.name} ${mealLabel}으로 바로 기록`}
+                            onPress={() => recordFoodNow(food)} style={styles.quickRecordButton}>
+                            <Text style={styles.quickRecordButtonText}>바로 기록</Text>
+                          </Pressable>
+                        </View>
+                      );
+                    })}
+                    {searchQuery.trim() !== '' && !searching && searchResults.length === 0 ? (
+                      <Text style={styles.empty}>검색 결과가 없어요. 직접 입력으로 기록해 주세요.</Text>
+                    ) : null}
+                  </View>
+                ) : null}
+
+                {recordMode === '영양표' ? (
+                  <View>
+                    <Text style={styles.sub}>
+                      포장지의 영양성분표를 그대로 옮기고, 먹은 양을 넣으면 환산해요.
+                    </Text>
+                    <TextInput value={mealName} onChangeText={setMealName}
+                      placeholder="음식 이름 (예: 단백질 바)" placeholderTextColor={COLORS.sub}
+                      style={styles.textInput} accessibilityLabel="음식 이름" />
+                    <View style={styles.fieldRow}>
+                      <NumberField label="표 기준량" value={labelBasis} onChange={setLabelBasis} suffix="g·ml" />
+                      <NumberField label="먹은 양" value={labelEaten} onChange={setLabelEaten} suffix="g·ml" />
+                    </View>
+                    <View style={styles.fieldRow}>
+                      <NumberField label="기준량당 열량" value={labelKcal} onChange={setLabelKcal} suffix="kcal" />
+                      <NumberField label="단백질" value={labelProtein} onChange={setLabelProtein} suffix="g" />
+                    </View>
+                    <View style={styles.fieldRow}>
+                      <NumberField label="탄수화물" value={labelCarbs} onChange={setLabelCarbs} suffix="g" />
+                      <NumberField label="지방" value={labelFat} onChange={setLabelFat} suffix="g" />
+                      <NumberField label="나트륨" value={labelSodium} onChange={setLabelSodium} suffix="mg" />
+                    </View>
+                    {labelPreview ? (
+                      <Text style={styles.recalcNote}>
+                        먹은 양으로 환산하면 약 {kcalText(labelPreview.kcal)}kcal · 단백질 {labelPreview.proteinG}g이에요.
+                      </Text>
+                    ) : null}
+                    <Pressable accessibilityRole="button" onPress={applyLabel} style={styles.secondaryButtonWide}>
+                      <Text style={styles.secondaryButtonText}>환산값으로 채우기</Text>
+                    </Pressable>
+                  </View>
+                ) : null}
+
+                {recordMode === '사진' ? (
+                  <View>
+                    <View style={styles.photoRow}>
+                      <Pressable accessibilityRole="button" onPress={() => pickPhoto(true)} style={styles.secondaryButton}>
+                        <Text style={styles.secondaryButtonText}>사진 찍기</Text>
                       </Pressable>
-                      <Pressable accessibilityRole="button"
-                        accessibilityLabel={`${food.name} 선택`}
-                        onPress={() => selectFood(food)} style={styles.textButton}>
-                        <Text style={styles.textButtonLabel}>선택</Text>
-                      </Pressable>
-                      <Pressable accessibilityRole="button"
-                        accessibilityLabel={`${food.name} ${mealLabel}으로 바로 기록`}
-                        onPress={() => recordFoodNow(food)} style={styles.quickRecordButton}>
-                        <Text style={styles.quickRecordButtonText}>바로 기록</Text>
+                      <Pressable accessibilityRole="button" onPress={() => pickPhoto(false)} style={styles.secondaryButton}>
+                        <Text style={styles.secondaryButtonText}>앨범에서 고르기</Text>
                       </Pressable>
                     </View>
-                  );
-                })}
-                {searchQuery.trim() !== '' && !searching && searchResults.length === 0 ? (
-                  <Text style={styles.empty}>검색 결과가 없어요. 직접 입력으로 기록해 주세요.</Text>
-                ) : null}
-              </View>
-            ) : null}
-
-            {recordMode === '영양표' ? (
-              <View>
-                <Text style={styles.sub}>
-                  포장지의 영양성분표를 그대로 옮기고, 먹은 양을 넣으면 환산해요.
-                  기준량은 표가 총 내용량 기준인지 1회 제공량 기준인지에 맞춰 넣어 주세요.
-                </Text>
-                <View style={styles.fieldRow}>
-                  <NumberField label="표 기준량" value={labelBasis} onChange={setLabelBasis} suffix="g·ml" />
-                  <NumberField label="먹은 양" value={labelEaten} onChange={setLabelEaten} suffix="g·ml" />
-                </View>
-                <View style={styles.fieldRow}>
-                  <NumberField label="기준량당 열량" value={labelKcal} onChange={setLabelKcal} suffix="kcal" />
-                  <NumberField label="단백질" value={labelProtein} onChange={setLabelProtein} suffix="g" />
-                </View>
-                <View style={styles.fieldRow}>
-                  <NumberField label="탄수화물" value={labelCarbs} onChange={setLabelCarbs} suffix="g" />
-                  <NumberField label="지방" value={labelFat} onChange={setLabelFat} suffix="g" />
-                  <NumberField label="나트륨" value={labelSodium} onChange={setLabelSodium} suffix="mg" />
-                </View>
-                {labelPreview ? (
-                  <Text style={styles.recalcNote}>
-                    먹은 양으로 환산하면 약 {labelPreview.kcal.toLocaleString()}kcal · 단백질 {labelPreview.proteinG}g
-                    {' '}· 탄수화물 {labelPreview.carbsG}g · 지방 {labelPreview.fatG}g · 나트륨 {labelPreview.sodiumMg.toLocaleString()}mg이에요.
-                  </Text>
-                ) : null}
-                <Pressable accessibilityRole="button" onPress={applyLabel} style={styles.secondaryButtonWide}>
-                  <Text style={styles.secondaryButtonText}>환산값으로 채우기</Text>
-                </Pressable>
-              </View>
-            ) : null}
-
-            {recordMode === '사진' || recordMode === '직접 입력' ? (
-            <View>
-            <View style={styles.photoRow}>
-              <Pressable accessibilityRole="button" onPress={() => pickPhoto(true)} style={styles.secondaryButton}>
-                <Text style={styles.secondaryButtonText}>사진 찍기</Text>
-              </Pressable>
-              <Pressable accessibilityRole="button" onPress={() => pickPhoto(false)} style={styles.secondaryButton}>
-                <Text style={styles.secondaryButtonText}>앨범에서 고르기</Text>
-              </Pressable>
-            </View>
-            {draftPhotoUri ? (
-              <View style={styles.draftRow}>
-                <Image source={{ uri: draftPhotoUri }} style={styles.draftThumb}
-                  accessibilityLabel="기록할 음식 사진" />
-                <View style={styles.recordBody}>
-                  <Text style={styles.recordTitle}>사진을 먼저 저장했어요</Text>
-                  <Text style={styles.sub}>아직 자동 분석은 없어요. 이름과 양을 확인해 확정해 주세요.</Text>
-                </View>
-                <Pressable accessibilityRole="button" accessibilityLabel="사진 지우기"
-                  onPress={() => setDraftPhotoUri(null)} style={styles.textButton}>
-                  <Text style={styles.deleteLabel}>지우기</Text>
-                </Pressable>
-              </View>
-            ) : null}
-            {recordMode === '사진' && draftPhotoUri ? (
-              photoAnalysis.configured ? (
-                <View>
-                  <Pressable accessibilityRole="button" onPress={analyzePhoto}
-                    style={styles.secondaryButtonWide}>
-                    <Text style={styles.secondaryButtonText}>
-                      {analyzing ? '사진을 분석하고 있어요…' : 'AI로 음식 후보 찾기'}
-                    </Text>
-                  </Pressable>
-                  {candidates.map((candidate) => (
-                    <Pressable key={candidate.foodName} accessibilityRole="button"
-                      accessibilityLabel={`${candidate.foodName} 후보 선택`}
-                      onPress={() => selectCandidate(candidate)} style={styles.recordRow}>
-                      <View style={styles.recordBody}>
-                        <Text style={styles.recordTitle}>{candidate.foodName}</Text>
-                        <Text style={styles.sub}>
-                          약 {candidate.kcalRange.min.toLocaleString()}–{candidate.kcalRange.max.toLocaleString()}kcal
-                          {' '}· 단백질 {candidate.proteinG}g · 확신도 {Math.round(candidate.confidence * 100)}%
-                        </Text>
+                    {draftPhotoUri ? (
+                      <View style={styles.draftRow}>
+                        <Image source={{ uri: draftPhotoUri }} style={styles.draftThumb}
+                          accessibilityLabel="기록할 음식 사진" />
+                        <View style={styles.recordBody}>
+                          <Text style={styles.recordTitle}>사진을 먼저 저장했어요</Text>
+                          <Text style={styles.sub}>이름과 양을 확인해 확정해 주세요.</Text>
+                        </View>
+                        <Pressable accessibilityRole="button" accessibilityLabel="사진 지우기"
+                          onPress={() => setDraftPhotoUri(null)} style={styles.textButton}>
+                          <Text style={styles.deleteLabel}>지우기</Text>
+                        </Pressable>
                       </View>
-                      <Text style={styles.textButtonLabel}>선택</Text>
+                    ) : null}
+                    {draftPhotoUri ? (
+                      photoAnalysis.configured ? (
+                        <View>
+                          <Pressable accessibilityRole="button" onPress={analyzePhoto}
+                            style={styles.secondaryButtonWide}>
+                            <Text style={styles.secondaryButtonText}>
+                              {analyzing ? '사진을 분석하고 있어요…' : 'AI로 음식 후보 찾기'}
+                            </Text>
+                          </Pressable>
+                          {candidates.map((candidate) => (
+                            <Pressable key={candidate.foodName} accessibilityRole="button"
+                              accessibilityLabel={`${candidate.foodName} 후보 선택`}
+                              onPress={() => selectCandidate(candidate)} style={styles.recordRow}>
+                              <View style={styles.recordBody}>
+                                <Text style={styles.recordTitle}>{candidate.foodName}</Text>
+                                <Text style={styles.sub}>
+                                  약 {rangeText(candidate.kcalRange.min, candidate.kcalRange.max)}
+                                  {' '}· 단백질 {candidate.proteinG}g · 확신도 {Math.round(candidate.confidence * 100)}%
+                                </Text>
+                                <Text style={styles.reliability}>신뢰도 낮음 · AI 추정이라 양 확인이 필요해요</Text>
+                              </View>
+                              <Text style={styles.textButtonLabel}>선택</Text>
+                            </Pressable>
+                          ))}
+                        </View>
+                      ) : (
+                        <View>
+                          <Text style={styles.footnote}>
+                            AI 사진 분석은 아직 연결되지 않았어요. 이름과 양을 직접 확인해 확정해요.
+                          </Text>
+                          <TextInput value={mealName} onChangeText={setMealName}
+                            placeholder="음식 이름 (예: 김치찌개 정식)" placeholderTextColor={COLORS.sub}
+                            style={styles.textInput} accessibilityLabel="음식 이름" />
+                          <View style={styles.fieldRow}>
+                            <NumberField label="보통 기준 칼로리" value={mealKcal} onChange={setMealKcal} suffix="kcal" />
+                            <NumberField label="보통 기준 단백질" value={mealProtein} onChange={setMealProtein} suffix="g" />
+                          </View>
+                        </View>
+                      )
+                    ) : null}
+                  </View>
+                ) : null}
+
+                {recordMode === '직접 입력' ? (
+                  <View>
+                    <TextInput value={mealName} onChangeText={setMealName}
+                      placeholder="음식 이름 (예: 김치찌개 정식)" placeholderTextColor={COLORS.sub}
+                      style={styles.textInput} accessibilityLabel="음식 이름" />
+                    <View style={styles.fieldRow}>
+                      <NumberField label="보통 기준 칼로리" value={mealKcal} onChange={setMealKcal} suffix="kcal" />
+                      <NumberField label="보통 기준 단백질" value={mealProtein} onChange={setMealProtein} suffix="g" />
+                    </View>
+                  </View>
+                ) : null}
+
+                {mealName.trim() !== '' && Number(mealKcal) > 0 ? (
+                  <View style={styles.confirmBox}>
+                    <Text style={styles.cardLabel}>기록할 음식</Text>
+                    <Text style={styles.cardTitle}>{mealLabel} · {mealName}</Text>
+                    <Text style={styles.sectionLabel}>먹은 양</Text>
+                    <Chips options={PORTIONS.map((p) => ({ value: p, label: p }))}
+                      value={portion} onChange={setPortion} />
+                    {portionPreview !== null ? (
+                      <Text style={styles.recalcNote}>
+                        {portion} 양으로 약 {kcalText(portionPreview)}kcal로 기록돼요.
+                      </Text>
+                    ) : null}
+                    {formError ? <Text style={styles.error}>{formError}</Text> : null}
+                    <Pressable accessibilityRole="button" onPress={addRecord} style={styles.primaryButton}>
+                      <Text style={styles.primaryButtonText}>기록하고 다음 두 끼니 계산하기</Text>
                     </Pressable>
-                  ))}
-                  {candidates.length > 0 ? (
-                    <Text style={styles.footnote}>후보를 고른 뒤 양 조절 칩으로 확정해 주세요. 분석값은 추정이에요.</Text>
-                  ) : null}
-                </View>
-              ) : (
-                <Text style={styles.footnote}>
-                  AI 사진 분석은 아직 연결되지 않았어요. 분석 서비스 키를 연결하면 후보가 뜨고,
-                  지금은 이름과 양을 직접 확인해 확정해요.
-                </Text>
-              )
-            ) : null}
+                  </View>
+                ) : (
+                  <View>
+                    {formError ? <Text style={styles.error}>{formError}</Text> : null}
+                  </View>
+                )}
+              </ScrollView>
             </View>
-            ) : null}
-            <TextInput value={mealName} onChangeText={setMealName}
-              placeholder="음식 이름 (예: 김치찌개 정식)" placeholderTextColor={COLORS.sub}
-              style={styles.textInput} accessibilityLabel="음식 이름" />
-            <View style={styles.fieldRow}>
-              <NumberField label="보통 기준 칼로리" value={mealKcal} onChange={setMealKcal} suffix="kcal" />
-              <NumberField label="보통 기준 단백질" value={mealProtein} onChange={setMealProtein} suffix="g" />
-            </View>
-            <Text style={styles.sectionLabel}>먹은 양</Text>
-            <Chips options={PORTIONS.map((p) => ({ value: p, label: p }))}
-              value={portion} onChange={setPortion} />
-            {portionPreview !== null ? (
-              <Text style={styles.recalcNote}>{portion} 양으로 약 {portionPreview.toLocaleString()}kcal로 기록돼요.</Text>
-            ) : null}
-            {formError ? <Text style={styles.error}>{formError}</Text> : null}
-            <Pressable accessibilityRole="button" onPress={addRecord} style={styles.primaryButton}>
-              <Text style={styles.primaryButtonText}>기록하고 다음 두 끼니 계산하기</Text>
-            </Pressable>
           </View>
-        ) : null}
+        </Modal>
 
         {tab === '체중' ? (
           <View>
@@ -1140,6 +1328,16 @@ export default function App() {
               <Text style={styles.menu}>동의를 철회하려면 아래에서 모든 기록을 지워 주세요.</Text>
             </View>
             <View style={styles.card}>
+              <Text style={styles.cardLabel}>정확한 칼로리 숨기기</Text>
+              <Text style={styles.menu}>
+                {hideKcal ? '지금은 정확한 숫자를 숨기고 있어요.' : '숫자에 집착하게 되면 숨길 수 있어요.'}
+              </Text>
+              <Pressable accessibilityRole="button" accessibilityState={{ selected: hideKcal }}
+                onPress={() => setHideKcal((v) => !v)} style={styles.secondaryButtonWide}>
+                <Text style={styles.secondaryButtonText}>{hideKcal ? '칼로리 다시 보이기' : '칼로리 숨기기'}</Text>
+              </Pressable>
+            </View>
+            <View style={styles.card}>
               <Text style={styles.cardLabel}>기록 현황</Text>
               <Text style={styles.menu}>
                 끼니 {records.length}개 · 체중 {weights.length}개 · 인바디 {inbodies.length}개 · 운동 {exercises.length}개
@@ -1180,12 +1378,23 @@ export default function App() {
         ) : null}
       </ScrollView>
 
+      {tab === '오늘' ? (
+        <View style={styles.fixedRecordWrap}>
+          <Pressable accessibilityRole="button" onPress={() => openSheet('검색')}
+            style={styles.fixedRecordButton}>
+            <Text style={styles.fixedRecordText}>＋ 끼니 기록하기</Text>
+          </Pressable>
+        </View>
+      ) : null}
       <View style={styles.tabBar}>
         {TABS.map((t) => {
           const selected = tab === t;
           return (
             <Pressable key={t} accessibilityRole="button" accessibilityState={{ selected }}
               onPress={() => setTab(t)} style={styles.tabItem}>
+              <Text style={[styles.tabIcon, selected && styles.tabLabelSelected]}>
+                {t === '오늘' ? '◉' : t === '체중' ? '⚖' : t === '인바디·운동' ? '♥' : '⚙'}
+              </Text>
               <Text style={[styles.tabLabel, selected && styles.tabLabelSelected]}>{t}</Text>
             </Pressable>
           );
@@ -1199,7 +1408,7 @@ export default function App() {
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: COLORS.bg },
   center: { alignItems: 'center', justifyContent: 'center' },
-  content: { padding: 20, paddingTop: 56, paddingBottom: 40, maxWidth: 560, width: '100%', alignSelf: 'center' },
+  content: { padding: 20, paddingTop: 56, paddingBottom: 110, maxWidth: 560, width: '100%', alignSelf: 'center' },
   brand: { fontSize: 15, fontWeight: '700', color: COLORS.green, letterSpacing: 0.5 },
   headerRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
   title: { fontSize: 28, fontWeight: '700', color: COLORS.ink, marginTop: 8, lineHeight: 36 },
@@ -1257,6 +1466,43 @@ const styles = StyleSheet.create({
   chartCol: { flex: 1, alignItems: 'center', justifyContent: 'flex-end' },
   chartBar: { width: '70%', maxWidth: 28, borderRadius: 6, backgroundColor: COLORS.green },
   chartLabel: { fontSize: 11, color: COLORS.sub, marginTop: 4 },
+  summaryCard: { backgroundColor: COLORS.surface, borderWidth: 1, borderColor: COLORS.line, borderRadius: 16, padding: 16, marginTop: 14 },
+  summaryRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  summaryLabel: { fontSize: 13, fontWeight: '700', color: COLORS.sub },
+  summaryValue: { fontSize: 17, fontWeight: '800', color: COLORS.ink },
+  progressTrack: { height: 8, borderRadius: 4, backgroundColor: COLORS.graySoft, marginTop: 10, overflow: 'hidden' },
+  progressFill: { height: 8, borderRadius: 4, backgroundColor: COLORS.green },
+  missingCard: { backgroundColor: COLORS.amberSoft, borderWidth: 1, borderColor: COLORS.amber, borderRadius: 16, padding: 16, marginTop: 14 },
+  missingRow: { flexDirection: 'row', gap: 8, marginTop: 12, flexWrap: 'wrap' },
+  missingButton: { flex: 1, minWidth: 96, minHeight: 48, borderRadius: 12, backgroundColor: COLORS.surface, borderWidth: 1, borderColor: COLORS.line, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 10 },
+  missingButtonText: { fontSize: 14, fontWeight: '700', color: COLORS.green },
+  emptyCard: { backgroundColor: COLORS.greenSoft, borderWidth: 1, borderColor: COLORS.green, borderRadius: 16, padding: 18, marginTop: 14 },
+  doneBadge: { width: 28, height: 28, borderRadius: 14, backgroundColor: COLORS.green, alignItems: 'center', justifyContent: 'center', marginRight: 12 },
+  doneBadgeText: { color: '#FFFFFF', fontSize: 15, fontWeight: '800' },
+  reliability: { fontSize: 12, color: COLORS.amber, marginTop: 3, fontWeight: '600' },
+  heroCard: { backgroundColor: COLORS.green, borderRadius: 20, padding: 20, marginTop: 16 },
+  heroLabel: { fontSize: 13, fontWeight: '800', color: '#CFE3D4', letterSpacing: 0.4 },
+  heroRange: { fontSize: 38, fontWeight: '900', color: '#FFFFFF', marginTop: 6, lineHeight: 44 },
+  heroProtein: { fontSize: 16, fontWeight: '700', color: '#FFFFFF', marginTop: 2 },
+  changeNote: { fontSize: 13, fontWeight: '700', color: '#8A5A00', marginTop: 10, lineHeight: 19 },
+  heroChip: { minHeight: 48, paddingHorizontal: 18, borderRadius: 24, borderWidth: 1, borderColor: 'rgba(255,255,255,0.55)', alignItems: 'center', justifyContent: 'center' },
+  heroChipSelected: { backgroundColor: '#FFFFFF', borderColor: '#FFFFFF' },
+  heroChipText: { fontSize: 15, color: '#FFFFFF', fontWeight: '600' },
+  heroChipTextSelected: { color: COLORS.green, fontWeight: '800' },
+  tentativeCard: { backgroundColor: COLORS.surface, borderWidth: 1, borderStyle: 'dashed', borderColor: COLORS.sub, borderRadius: 16, padding: 16, marginTop: 12, opacity: 0.92 },
+  tentativeLabel: { fontSize: 12, fontWeight: '700', color: COLORS.sub },
+  tentativeRange: { fontSize: 24, fontWeight: '800', color: COLORS.ink, marginTop: 4 },
+  fixedRecordWrap: { paddingHorizontal: 20, paddingTop: 10, paddingBottom: 10, backgroundColor: COLORS.bg, maxWidth: 560, width: '100%', alignSelf: 'center' },
+  fixedRecordButton: { minHeight: 56, borderRadius: 16, backgroundColor: COLORS.green, alignItems: 'center', justifyContent: 'center', shadowColor: '#000000', shadowOpacity: 0.18, shadowRadius: 10, shadowOffset: { width: 0, height: 4 }, elevation: 4 },
+  fixedRecordText: { color: '#FFFFFF', fontSize: 17, fontWeight: '800' },
+  sheetBackdrop: { flex: 1, backgroundColor: 'rgba(35,32,27,0.45)', justifyContent: 'flex-end' },
+  sheetBackdropTouch: { flex: 1, outlineWidth: 0 } as never,
+  sheet: { maxHeight: '88%', backgroundColor: COLORS.bg, borderTopLeftRadius: 24, borderTopRightRadius: 24 },
+  sheetContent: { padding: 20, paddingBottom: 36, maxWidth: 560, width: '100%', alignSelf: 'center' },
+  sheetHandle: { width: 44, height: 5, borderRadius: 3, backgroundColor: COLORS.line, alignSelf: 'center', marginBottom: 10 },
+  sheetTitle: { fontSize: 22, fontWeight: '800', color: COLORS.ink },
+  confirmBox: { backgroundColor: COLORS.greenSoft, borderWidth: 1, borderColor: COLORS.green, borderRadius: 16, padding: 16, marginTop: 18 },
+  tabIcon: { fontSize: 19, color: COLORS.sub, lineHeight: 22 },
   tabBar: { flexDirection: 'row', borderTopWidth: 1, borderTopColor: COLORS.line, backgroundColor: COLORS.surface, paddingBottom: 8 },
   tabItem: { flex: 1, minHeight: 56, alignItems: 'center', justifyContent: 'center' },
   tabLabel: { fontSize: 15, color: COLORS.sub, fontWeight: '600' },

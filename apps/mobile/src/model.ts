@@ -13,7 +13,7 @@ import {
   type SegmentalMuscle,
   type Sex,
   type WeightTrend,
-} from '../../../packages/domain/src/index';
+} from '../../../packages/domain/src/index.ts';
 
 export interface Profile {
   sex: Sex;
@@ -173,6 +173,31 @@ export interface DayExtras {
   leanBodyMassKg?: number;
   /** 오늘 추가 운동 추정 소모(kcal). 엔진이 50%까지만 예산에 반영한다. */
   exerciseExtraKcal?: number;
+  /** 사용자가 "안 먹었어요"로 확인한 끼니. 0 기록과 구분해 다음 슬롯에서 제외한다. */
+  skippedLabels?: MealLabel[];
+}
+
+export type MealSituation = '집밥' | '편의점' | '배달';
+export const MEAL_SITUATIONS: MealSituation[] = ['집밥', '편의점', '배달'];
+
+/** 출처별 신뢰도 표시. 수치가 어디서 왔는지 화면에서 바로 읽히게 한다. */
+export function sourceReliability(source?: string): { label: string; detail: string } {
+  if (!source) return { label: '출처 없음', detail: '값의 근거를 알 수 없어요' };
+  if (source.includes('식약처')) return { label: '신뢰도 높음', detail: '식약처 식품영양성분DB 값' };
+  if (source.includes('영양성분표')) return { label: '신뢰도 높음', detail: '포장지 영양성분표 환산값' };
+  if (source.includes('AI')) return { label: '신뢰도 낮음', detail: 'AI 추정이라 양 확인이 필요해요' };
+  if (source.includes('직접')) return { label: '사용자 확인', detail: '직접 입력한 값' };
+  return { label: '추정치', detail: '내장 음식 데이터 추정치' };
+}
+
+/** 시간이 지났는데 기록이 없는 끼니. 확인 전까지 0으로 계산하지 않는다. */
+export function missingMealLabels(
+  records: MealRecord[], dateKey: string, hour: number, skipped: MealLabel[] = [],
+): Array<Exclude<MealLabel, '간식'>> {
+  const done = new Set(records.filter((r) => r.dateKey === dateKey).map((r) => r.label));
+  const due: Array<[Exclude<MealLabel, '간식'>, number]> = [['아침', 10], ['점심', 15], ['저녁', 21]];
+  return due.filter(([label, endHour]) => hour >= endHour && !done.has(label) && !skipped.includes(label))
+    .map(([label]) => label);
 }
 
 export function buildDayView(
@@ -199,7 +224,7 @@ export function buildDayView(
     .filter((r) => r.label === '간식')
     .reduce((sum, r) => sum + r.proteinG, 0);
 
-  const doneLabels = new Set(today.map((r) => r.label));
+  const doneLabels = new Set<MealLabel>([...today.map((r) => r.label), ...(extras.skippedLabels ?? [])]);
   const remainingToday = MAIN_MEALS.filter((label) => !doneLabels.has(label));
   const slots: MealSlot[] = remainingToday
     .slice(0, 2)
@@ -232,18 +257,31 @@ export function buildDayView(
   };
 }
 
-/** 메뉴 조합 제안. 실제 메뉴 DB 연동 전 단계의 규칙 기반 제안이다. */
-export function menuSuggestions(kcal: number, proteinG: number): string[] {
+/** 메뉴 조합 제안. 상황 태그(집밥/편의점/배달)별로 실행 가능한 조합을 준다. */
+export function menuSuggestions(
+  kcal: number, proteinG: number, situation: MealSituation = '집밥',
+): string[] {
+  const rice = kcal >= 650 ? '한 공기' : kcal >= 520 ? '2/3 공기' : '반 공기';
+  if (situation === '편의점') {
+    return proteinG >= 30
+      ? ['닭가슴살 도시락 + 삶은 계란 1개', '참치 삼각김밥 1개 + 단백질 음료 + 샐러드']
+      : ['계란·참치 김밥 + 두유 한 팩', '그릭요거트 + 삶은 계란 2개 + 과일'];
+  }
+  if (situation === '배달') {
+    return proteinG >= 30
+      ? [`순두부찌개 또는 닭갈비 1인분, 밥은 ${rice}, 튀김은 빼고`, '연어 포케 또는 닭가슴살 샐러드 + 현미밥 추가']
+      : [`김치찌개 1인분, 밥은 ${rice}, 반찬은 나물 위주`, '닭가슴살 샌드위치 + 아메리카노'];
+  }
   if (proteinG >= 40) {
     return [
       `닭가슴살·두부 덮밥 + 채소 반찬 (단백질 ${proteinG}g 맞추기)`,
-      `연어 또는 고등어 구이 정식, 밥은 ${kcal >= 650 ? '한 공기' : '반 공기'}`,
+      `연어 또는 고등어 구이 정식, 밥은 ${rice}`,
     ];
   }
   if (proteinG >= 28) {
     return [
       '계란·참치 김밥 + 두유 한 팩',
-      `순두부찌개 + 밥 ${kcal >= 600 ? '한 공기' : '2/3 공기'}, 반찬은 나물 위주`,
+      `순두부찌개 + 밥 ${rice}, 반찬은 나물 위주`,
     ];
   }
   return [
