@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { KOREAN_FOODS, scaleFood, searchFoods } from "../src/foods.ts";
+import {
+  KOREAN_FOODS,
+  rankFrequentFoods,
+  scaleFood,
+  searchFoods,
+} from "../src/foods.ts";
 
 test("한국 음식 110종 이상이 카테고리별로 분산돼 있다", () => {
   assert.ok(KOREAN_FOODS.length >= 110, `현재 ${KOREAN_FOODS.length}종`);
@@ -39,7 +44,8 @@ test("id가 중복되지 않고 모든 값이 양수다(나트륨은 0 허용)",
     assert.ok(food.proteinG > 0, food.id);
     assert.ok(food.carbsG > 0, food.id);
     assert.ok(food.fatG > 0, food.id);
-    assert.ok(food.sodiumMg >= 0, food.id);
+    // 로컬 데이터는 나트륨이 항상 있다(식약처 항목만 undefined일 수 있다).
+    assert.ok(food.sodiumMg !== undefined && food.sodiumMg >= 0, food.id);
   }
 });
 
@@ -124,4 +130,46 @@ test("scaleFood는 배율을 적용해 반올림한다", () => {
     fatG: 0.4,
     sodiumMg: 20,
   });
+});
+
+test("rankFrequentFoods는 횟수 내림차순, 동률이면 최근순이다", () => {
+  const ranked = rankFrequentFoods([
+    { name: "김치찌개", kcal: 320, proteinG: 18, createdAt: 1000 },
+    { name: "흰쌀밥", kcal: 310, proteinG: 6, createdAt: 2000 },
+    { name: "김치찌개", kcal: 244, proteinG: 10, createdAt: 3000 },
+    { name: "라면", kcal: 500, proteinG: 11, createdAt: 4000 },
+    { name: "흰쌀밥", kcal: 310, proteinG: 6, createdAt: 500 },
+  ]);
+
+  // 김치찌개·흰쌀밥 모두 2회지만 김치찌개의 마지막 기록이 더 최근이다.
+  assert.deepEqual(
+    ranked.map((f) => f.name),
+    ["김치찌개", "흰쌀밥", "라면"],
+  );
+  // kcal·proteinG는 가장 최근 기록의 값이다.
+  assert.deepEqual(ranked[0], {
+    name: "김치찌개",
+    count: 2,
+    kcal: 244,
+    proteinG: 10,
+    lastRecordedAt: 3000,
+  });
+  assert.equal(ranked[1]?.lastRecordedAt, 2000);
+});
+
+test("rankFrequentFoods는 공백만 다른 이름을 묶고 limit을 지킨다", () => {
+  const records = [
+    { name: "김치 찌개", kcal: 300, proteinG: 15, createdAt: 1000 },
+    { name: "김치찌개", kcal: 244, proteinG: 10, createdAt: 2000 },
+    { name: "  ", kcal: 0, proteinG: 0, createdAt: 3000 },
+    { name: "라면", kcal: 500, proteinG: 11, createdAt: 4000 },
+  ];
+  const ranked = rankFrequentFoods(records);
+  assert.equal(ranked.length, 2);
+  assert.equal(ranked[0]?.name, "김치찌개"); // 가장 최근 기록의 이름
+  assert.equal(ranked[0]?.count, 2);
+
+  assert.equal(rankFrequentFoods(records, 1).length, 1);
+  assert.deepEqual(rankFrequentFoods(records, 0), []);
+  assert.deepEqual(rankFrequentFoods([]), []);
 });

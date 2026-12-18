@@ -1,8 +1,9 @@
 import {
   KOREAN_FOODS,
+  parseMfdsResponse,
   searchFoods,
   type FoodItem,
-} from '../../../packages/domain/src/index';
+} from '../../../packages/domain/src/index.ts';
 
 /**
  * 외부 서비스 연결 지점.
@@ -20,6 +21,8 @@ export interface FoodSearchResult {
   items: FoodItem[];
   /** 결과가 어디서 왔는지. 화면에 출처를 정직하게 표시하기 위한 값 */
   source: 'local' | 'mfds';
+  /** 폴백이 일어난 이유 등, 화면에 그대로 보여줄 안내 문구 */
+  notice?: string;
 }
 
 export interface FoodDatabaseAdapter {
@@ -40,75 +43,74 @@ export const localFoodDatabase: FoodDatabaseAdapter = {
 const MFDS_ENDPOINT =
   'https://apis.data.go.kr/1471000/FoodNtrCpntDbInfo03/getFoodNtrCpntDbInq03';
 
-function num(value: unknown): number {
-  const parsed = Number(String(value ?? '').replace(/[^0-9.]/g, ''));
-  return Number.isFinite(parsed) ? parsed : 0;
-}
-
 /**
  * 식약처 식품영양성분DB정보 OpenAPI 어댑터.
  * 공공데이터포털(data.go.kr)에서 "식품의약품안전처_식품영양성분DB정보"
  * 활용신청 후 받은 인증키를 EXPO_PUBLIC_MFDS_API_KEY에 넣으면 동작한다.
+ * 키 발급 절차는 docs/INTEGRATIONS.md 참고.
  *
- * 응답 필드명은 구·신 스키마가 섞여 있어 방어적으로 읽는다.
- * 실제 키로 첫 호출 시 필드 매핑을 한 번 검증해야 한다.
+ * 동작 원칙:
+ * - 키가 없으면 내장 데이터(로컬 추정치)로 검색한다.
+ * - 키가 있어도 호출 실패·시간 초과·0건이면 내장 데이터로 폴백하고,
+ *   그 사실을 notice로 화면에 알린다. 검색이 끊겨 기록이 막히면 안 된다.
+ * - 같은 검색어는 세션 캐시로 재사용해 무료 한도와 응답 시간을 아낀다.
+ * - 응답 변환(기준량→1회 제공량 환산 등)은 도메인 parseMfdsResponse가 한다.
  */
-export function createMfdsFoodDatabase(apiKey: string | undefined): FoodDatabaseAdapter {
+export function createMfdsFoodDatabase(
+  apiKey: string | undefined,
+  fetchFn: typeof fetch = fetch,
+): FoodDatabaseAdapter {
+  const cache = new Map<string, FoodSearchResult>();
   return {
     name: '식약처 식품영양성분DB',
     configured: Boolean(apiKey),
     async search(query) {
       if (!apiKey) return localFoodDatabase.search(query);
-      const params = new URLSearchParams({
-        serviceKey: apiKey,
-        pageNo: '1',
-        numOfRows: '10',
-        type: 'json',
-        FOOD_NM_KR: query,
-      });
-      const response = await fetch(`${MFDS_ENDPOINT}?${params.toString()}`);
-      if (!response.ok) throw new Error(`식약처 DB 응답 오류 (${response.status})`);
-      const data: unknown = await response.json();
-      const items = extractMfdsItems(data).map(mfdsItemToFood).filter(
-        (item): item is FoodItem => item !== null,
-      );
-      return { items, source: 'mfds' };
+      // 공백이 들어가면 식약처 검색이 0건이 된다.
+      const keyword = query.replace(/\s+/g, '');
+      const cached = cache.get(keyword);
+      if (cached) return cached;
+      try {
+        // 포털이 주는 Encoding 키를 그대로 넣어도, Decoding 키를 넣어도 되게 한다.
+        let key = apiKey;
+        try { key = decodeURIComponent(apiKey); } catch { /* 원본 사용 */ }
+        const params = new URLSearchParams({
+          serviceKey: key,
+          pageNo: '1',
+          numOfRows: '30',
+          type: 'json',
+          FOOD_NM_KR: keyword,
+        });
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 5000);
+        let response: Response;
+        try {
+          response = await fetchFn(`${MFDS_ENDPOINT}?${params.toString()}`, {
+            signal: controller.signal,
+          });
+        } finally {
+          clearTimeout(timer);
+        }
+        if (!response.ok) throw new Error(`식약처 DB 응답 오류 (${response.status})`);
+        const items = parseMfdsResponse(await response.json(), keyword);
+        if (items.length === 0) {
+          const local = await localFoodDatabase.search(query);
+          return {
+            ...local,
+            notice: '식약처 DB에 결과가 없어 내장 음식 데이터 추정치를 보여줘요.',
+          };
+        }
+        const result: FoodSearchResult = { items, source: 'mfds' };
+        cache.set(keyword, result);
+        return result;
+      } catch {
+        const local = await localFoodDatabase.search(query);
+        return {
+          ...local,
+          notice: '식약처 DB에 연결하지 못해 내장 음식 데이터 추정치를 보여줘요.',
+        };
+      }
     },
-  };
-}
-
-function extractMfdsItems(data: unknown): Array<Record<string, unknown>> {
-  const root = data as { body?: { items?: unknown }; response?: { body?: { items?: unknown } } };
-  const items = root?.body?.items ?? root?.response?.body?.items;
-  if (Array.isArray(items)) return items as Array<Record<string, unknown>>;
-  const wrapped = items as { item?: unknown } | undefined;
-  if (Array.isArray(wrapped?.item)) return wrapped.item as Array<Record<string, unknown>>;
-  if (wrapped?.item && typeof wrapped.item === 'object') {
-    return [wrapped.item as Record<string, unknown>];
-  }
-  return [];
-}
-
-function mfdsItemToFood(raw: Record<string, unknown>): FoodItem | null {
-  const name = String(raw.FOOD_NM_KR ?? raw.DESC_KOR ?? '').trim();
-  if (!name) return null;
-  // 신 스키마: AMT_NUM1 에너지, AMT_NUM3 단백질, AMT_NUM4 지방,
-  // AMT_NUM6 탄수화물, AMT_NUM13 나트륨(추정). 구 스키마: NUTR_CONT1~6.
-  const kcal = num(raw.AMT_NUM1 ?? raw.NUTR_CONT1);
-  if (!(kcal > 0)) return null;
-  const servingGrams = num(raw.SERVING_SIZE ?? raw.FOOD_WEIGHT ?? raw.Z10500) || 100;
-  return {
-    id: `mfds-${String(raw.FOOD_CD ?? name)}`,
-    name,
-    category: String(raw.FOOD_CAT1_NM ?? raw.GROUP_NAME ?? '식약처 DB'),
-    servingLabel: `${servingGrams}g 기준`,
-    servingGrams,
-    kcal: Math.round(kcal),
-    proteinG: num(raw.AMT_NUM3 ?? raw.NUTR_CONT3),
-    carbsG: num(raw.AMT_NUM6 ?? raw.NUTR_CONT2),
-    fatG: num(raw.AMT_NUM4 ?? raw.NUTR_CONT4),
-    sodiumMg: Math.round(num(raw.AMT_NUM13 ?? raw.NUTR_CONT6)),
-    source: '식약처 식품영양성분DB',
   };
 }
 
@@ -208,5 +210,15 @@ export const inBodyOcr: InBodyOcrAdapter = createInBodyOcrAdapter(
   env.EXPO_PUBLIC_INBODY_OCR_URL,
 );
 
-/** 자주 먹는 음식 바로가기. 검색 전에도 한 번에 기록할 수 있게 한다. */
-export const QUICK_FOODS: FoodItem[] = KOREAN_FOODS.slice(0, 8);
+/**
+ * 빠른 선택 바로가기. 기록이 없을 때 검색 없이 한 번에 고를 수 있게
+ * 끼니·간식에서 자주 먹는 음식으로 골랐다. 기록이 쌓이면 화면에서는
+ * 본인의 자주 먹는 음식이 이 목록보다 앞에 온다.
+ */
+const QUICK_FOOD_IDS = [
+  'kimchi-jjigae', 'gimbap', 'chicken-breast', 'boiled-eggs',
+  'brown-rice', 'doenjang-jjigae', 'greek-yogurt', 'americano',
+];
+export const QUICK_FOODS: FoodItem[] = QUICK_FOOD_IDS
+  .map((id) => KOREAN_FOODS.find((food) => food.id === id))
+  .filter((food): food is FoodItem => food !== undefined);

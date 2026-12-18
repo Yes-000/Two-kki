@@ -30,7 +30,8 @@ export interface FoodItem {
   proteinG: number;
   carbsG: number;
   fatG: number;
-  sodiumMg: number;
+  /** 나트륨mg. 식약처 DB에서 측정 안 한 항목은 undefined다(0과 다름). */
+  sodiumMg?: number;
   source: string;
 }
 
@@ -208,6 +209,17 @@ function normalize(text: string): string {
 }
 
 /**
+ * 검색 인덱스: 모듈 로드 시 정규화된 이름·별칭을 미리 계산해 둔다.
+ * searchFoods가 호출마다 전체 목록을 다시 정규화하지 않는다.
+ */
+const FOOD_SEARCH_INDEX = KOREAN_FOODS.map((food, index) => ({
+  food,
+  index,
+  name: normalize(food.name),
+  aliases: (food.aliases ?? []).map(normalize),
+}));
+
+/**
  * 이름·별칭 부분일치 검색. 공백은 무시하고, 앞부분 일치가 부분 일치보다
  * 먼저 온다. 빈 쿼리(공백만 포함)는 빈 배열을 돌려준다.
  */
@@ -216,16 +228,14 @@ export function searchFoods(query: string, limit = 8): FoodItem[] {
   if (q.length === 0 || limit <= 0) return [];
 
   const scored: { food: FoodItem; score: number; index: number }[] = [];
-  KOREAN_FOODS.forEach((food, index) => {
-    const name = normalize(food.name);
-    const aliases = (food.aliases ?? []).map(normalize);
+  for (const { food, index, name, aliases } of FOOD_SEARCH_INDEX) {
     let score: number | null = null;
     if (name.startsWith(q)) score = 0;
     else if (aliases.some((a) => a.startsWith(q))) score = 1;
     else if (name.includes(q)) score = 2;
     else if (aliases.some((a) => a.includes(q))) score = 3;
     if (score !== null) scored.push({ food, score, index });
-  });
+  }
 
   scored.sort(
     (a, b) =>
@@ -241,12 +251,14 @@ export interface ScaledNutrition {
   proteinG: number;
   carbsG: number;
   fatG: number;
-  sodiumMg: number;
+  /** 원본 음식의 나트륨이 측정 안 된 값이면 undefined로 전파된다. */
+  sodiumMg?: number;
 }
 
 /**
  * 1인분 기준값에 배율(예: 0.5 = 반 인분, 1.5 = 1.5인분)을 적용한다.
  * 칼로리·나트륨은 정수, 단백질·탄수화물·지방은 소수 첫째 자리로 반올림한다.
+ * 나트륨이 없는(undefined) 음식은 결과에서도 undefined다.
  */
 export function scaleFood(food: FoodItem, factor: number): ScaledNutrition {
   const round1 = (v: number) => Math.round(v * 10) / 10;
@@ -255,6 +267,84 @@ export function scaleFood(food: FoodItem, factor: number): ScaledNutrition {
     proteinG: round1(food.proteinG * factor),
     carbsG: round1(food.carbsG * factor),
     fatG: round1(food.fatG * factor),
-    sodiumMg: Math.round(food.sodiumMg * factor),
+    ...(food.sodiumMg !== undefined
+      ? { sodiumMg: Math.round(food.sodiumMg * factor) }
+      : {}),
   };
+}
+
+/** 자주/최근 음식 랭킹의 입력: 기록 한 건에서 필요한 값만 추린 형태. */
+export interface FrequentFoodRecord {
+  name: string;
+  kcal: number;
+  proteinG: number;
+  /** 기록 시각(epoch ms). */
+  createdAt: number;
+}
+
+export interface FrequentFood {
+  name: string;
+  /** 기록 횟수. */
+  count: number;
+  /** 가장 최근 기록의 kcal. */
+  kcal: number;
+  /** 가장 최근 기록의 단백질g. */
+  proteinG: number;
+  /** 마지막 기록 시각(epoch ms). */
+  lastRecordedAt: number;
+}
+
+/**
+ * 기록에서 자주 먹은 음식을 뽑는다. 이름별 횟수 내림차순, 동률이면
+ * 마지막 기록이 최근인 순이다. kcal·proteinG는 가장 최근 기록의 값을 쓴다.
+ *
+ * 이름은 공백을 제거하고 비교하므로 "김치 찌개"와 "김치찌개"는 같은
+ * 음식으로 묶이고, 표시 이름은 가장 최근 기록의 이름을 쓴다.
+ * 빈 이름 기록은 무시하고, limit이 0 이하면 빈 배열이다.
+ */
+export function rankFrequentFoods(
+  records: Array<{
+    name: string;
+    kcal: number;
+    proteinG: number;
+    createdAt: number;
+  }>,
+  limit = 8,
+): FrequentFood[] {
+  if (limit <= 0) return [];
+
+  const byName = new Map<string, FrequentFood>();
+  for (const record of records) {
+    const name = record.name.trim();
+    if (name.length === 0) continue;
+    const key = normalize(name);
+    const existing = byName.get(key);
+    if (!existing) {
+      byName.set(key, {
+        name,
+        count: 1,
+        kcal: record.kcal,
+        proteinG: record.proteinG,
+        lastRecordedAt: record.createdAt,
+      });
+    } else {
+      existing.count += 1;
+      // 같은 시각이면 뒤에 온 기록을 최근으로 본다(기록은 시간순으로 쌓인다).
+      if (record.createdAt >= existing.lastRecordedAt) {
+        existing.name = name;
+        existing.kcal = record.kcal;
+        existing.proteinG = record.proteinG;
+        existing.lastRecordedAt = record.createdAt;
+      }
+    }
+  }
+
+  return [...byName.values()]
+    .sort(
+      (a, b) =>
+        b.count - a.count ||
+        b.lastRecordedAt - a.lastRecordedAt ||
+        a.name.localeCompare(b.name, "ko"),
+    )
+    .slice(0, limit);
 }

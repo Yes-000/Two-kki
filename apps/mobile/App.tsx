@@ -1,11 +1,12 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as ImagePicker from 'expo-image-picker';
 import { StatusBar } from 'expo-status-bar';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Image, Platform, Pressable, ScrollView, Share, StyleSheet, Text, TextInput, View } from 'react-native';
 import {
   convertNutritionLabel,
   scaleFood,
+  searchFoods,
   type ActivityLevel,
   type FoodItem,
   type Goal,
@@ -61,6 +62,14 @@ type Tab = '오늘' | '체중' | '인바디·운동' | '내 정보';
 const TABS: Tab[] = ['오늘', '체중', '인바디·운동', '내 정보'];
 type RecordMode = '검색' | '사진' | '영양표' | '직접 입력';
 const RECORD_MODES: RecordMode[] = ['검색', '사진', '영양표', '직접 입력'];
+
+/** 현재 시각으로 끼니 라벨 기본값을 정한다. 초기값에만 쓰고, 이후엔 사용자가 바꾼 값을 따른다. */
+function defaultMealLabel(hour: number): MealLabel {
+  if (hour >= 5 && hour < 10) return '아침';
+  if (hour >= 10 && hour < 15) return '점심';
+  if (hour >= 15 && hour < 21) return '저녁';
+  return '간식';
+}
 
 interface StoredState {
   profile: Profile | null;
@@ -126,7 +135,7 @@ export default function App() {
   const [activity, setActivity] = useState<ActivityLevel>('light');
   const [goal, setGoal] = useState<Goal>('lose');
   const [resistance, setResistance] = useState(false);
-  const [mealLabel, setMealLabel] = useState<MealLabel>('아침');
+  const [mealLabel, setMealLabel] = useState<MealLabel>(() => defaultMealLabel(new Date().getHours()));
   const [mealName, setMealName] = useState('');
   const [mealKcal, setMealKcal] = useState('');
   const [mealProtein, setMealProtein] = useState('');
@@ -150,8 +159,12 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<FoodItem[]>([]);
   const [searchSource, setSearchSource] = useState('');
+  const [searching, setSearching] = useState(false);
+  // 디바운스 타이머와 검색 순번. 늦게 도착한 옛 응답이 새 결과를 덮지 않게 막는다.
+  const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const searchSeqRef = useRef(0);
   const [pendingNutrients, setPendingNutrients] = useState<{
-    carbsG: number; fatG: number; sodiumMg: number; source: string;
+    carbsG: number; fatG: number; sodiumMg?: number; source: string;
   } | null>(null);
   const [candidates, setCandidates] = useState<PhotoAnalysisCandidate[]>([]);
   const [analyzing, setAnalyzing] = useState(false);
@@ -194,6 +207,10 @@ export default function App() {
     AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(stored)).catch(() => undefined);
   }, [loaded, profile, records, weights, inbodies, exercises, draftPhotoUri, draftInbodyPhotoUri, consent]);
 
+  useEffect(() => () => {
+    if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
+  }, []);
+
   const dateKey = todayKey();
   const todayRecords = useMemo(
     () => records.filter((r) => r.dateKey === dateKey).sort((a, b) => a.createdAt - b.createdAt),
@@ -221,6 +238,40 @@ export default function App() {
     [weights, records, dateKey],
   );
   const routine = useMemo(() => todayRoutine(latestInbody), [latestInbody]);
+
+  /**
+   * 자주 먹는 음식: 이름별 빈도순(같으면 최근순) 상위 8개.
+   * 칩을 누르면 latest(가장 최근 기록) 값을 그대로 복제해 원탭 기록한다.
+   */
+  const frequentFoods = useMemo(() => {
+    const byName = new Map<string, { count: number; latest: MealRecord }>();
+    for (const record of records) {
+      const name = record.name.trim();
+      if (!name) continue;
+      const entry = byName.get(name);
+      if (!entry) {
+        byName.set(name, { count: 1, latest: record });
+      } else {
+        entry.count += 1;
+        if (record.createdAt > entry.latest.createdAt) entry.latest = record;
+      }
+    }
+    return [...byName.values()]
+      .sort((a, b) => b.count - a.count || b.latest.createdAt - a.latest.createdAt)
+      .slice(0, 8);
+  }, [records]);
+
+  /** 그 음식을 마지막으로 먹은 양. 기록이 없거나 양이 비어 있으면 undefined(보통으로 본다). */
+  const lastPortionFor = (name: string): Portion | undefined => {
+    const target = name.trim();
+    let latest: MealRecord | undefined;
+    for (const record of records) {
+      if (record.name.trim() === target && (!latest || record.createdAt > latest.createdAt)) {
+        latest = record;
+      }
+    }
+    return latest?.portion;
+  };
 
   const saveProfile = () => {
     const ageYears = Number(age); const heightCm = Number(height); const weightKg = Number(weight);
@@ -272,22 +323,25 @@ export default function App() {
     }
   };
 
-  const addRecord = () => {
-    const baseKcal = Number(mealKcal); const baseProtein = Number(mealProtein || '0');
-    if (!mealName.trim() || !(baseKcal > 0)) {
-      setFormError('음식 이름과 보통 기준 칼로리를 입력해 주세요.'); return;
-    }
+  /**
+   * 기록 추가 공통 경로. 폼 기록·자주 먹는 음식 원탭·검색 결과 바로 기록이 모두 여기로 온다.
+   * 값은 이미 양이 반영된 최종값으로 받는다. 기록 후 폼을 비우고 끼니 라벨을 다음으로 전진시킨다.
+   */
+  const commitRecord = (input: {
+    name: string; kcal: number; proteinG: number; portion?: Portion;
+    carbsG?: number; fatG?: number; sodiumMg?: number; source?: string;
+  }) => {
+    const now = Date.now();
     setFormError('');
-    const factor = PORTION_FACTOR[portion];
     setRecords((prev) => [...prev, {
-      id: `${Date.now()}`, label: mealLabel, name: mealName.trim(),
-      kcal: Math.round(baseKcal * factor), proteinG: Math.round(baseProtein * factor),
-      dateKey, createdAt: Date.now(),
-      photoUri: draftPhotoUri ?? undefined, portion,
-      carbsG: pendingNutrients ? Math.round(pendingNutrients.carbsG * factor * 10) / 10 : undefined,
-      fatG: pendingNutrients ? Math.round(pendingNutrients.fatG * factor * 10) / 10 : undefined,
-      sodiumMg: pendingNutrients ? Math.round(pendingNutrients.sodiumMg * factor) : undefined,
-      source: pendingNutrients?.source ?? '직접 입력',
+      // 원탭 기록은 연타가 쉬워 같은 밀리초 id 충돌을 피한다.
+      id: `${now}-${Math.floor(Math.random() * 1_000_000)}`,
+      label: mealLabel, name: input.name,
+      kcal: input.kcal, proteinG: input.proteinG,
+      dateKey, createdAt: now,
+      photoUri: draftPhotoUri ?? undefined, portion: input.portion,
+      carbsG: input.carbsG, fatG: input.fatG, sodiumMg: input.sodiumMg,
+      source: input.source ?? '직접 입력',
     }]);
     setPendingNutrients(null);
     setCandidates([]);
@@ -296,6 +350,45 @@ export default function App() {
     const order: MealLabel[] = ['아침', '점심', '저녁'];
     const idx = order.indexOf(mealLabel);
     if (idx >= 0 && idx < order.length - 1) setMealLabel(order[idx + 1]);
+  };
+
+  const addRecord = () => {
+    const baseKcal = Number(mealKcal); const baseProtein = Number(mealProtein || '0');
+    if (!mealName.trim() || !(baseKcal > 0)) {
+      setFormError('음식 이름과 보통 기준 칼로리를 입력해 주세요.'); return;
+    }
+    const factor = PORTION_FACTOR[portion];
+    commitRecord({
+      name: mealName.trim(),
+      kcal: Math.round(baseKcal * factor),
+      proteinG: Math.round(baseProtein * factor),
+      portion,
+      carbsG: pendingNutrients ? Math.round(pendingNutrients.carbsG * factor * 10) / 10 : undefined,
+      fatG: pendingNutrients ? Math.round(pendingNutrients.fatG * factor * 10) / 10 : undefined,
+      sodiumMg: pendingNutrients?.sodiumMg !== undefined
+        ? Math.round(pendingNutrients.sodiumMg * factor) : undefined,
+      source: pendingNutrients?.source,
+    });
+  };
+
+  /** 자주 먹는 음식 원탭 복제: 가장 최근 기록값을 그대로 현재 끼니에 기록한다. */
+  const recordFrequent = (latest: MealRecord) => {
+    commitRecord({
+      name: latest.name, kcal: latest.kcal, proteinG: latest.proteinG,
+      portion: latest.portion, carbsG: latest.carbsG, fatG: latest.fatG,
+      sodiumMg: latest.sodiumMg, source: latest.source,
+    });
+  };
+
+  /** 검색 결과 바로 기록: 마지막으로 먹은 양(없으면 보통)으로 즉시 기록한다. */
+  const recordFoodNow = (food: FoodItem) => {
+    const foodPortion = lastPortionFor(food.name) ?? '보통';
+    const scaled = scaleFood(food, PORTION_FACTOR[foodPortion]);
+    commitRecord({
+      name: food.name, kcal: scaled.kcal, proteinG: scaled.proteinG,
+      portion: foodPortion, carbsG: scaled.carbsG, fatG: scaled.fatG,
+      sodiumMg: scaled.sodiumMg, source: food.source,
+    });
   };
 
   const addWeight = () => {
@@ -345,25 +438,48 @@ export default function App() {
     setExName(''); setExMinutes(''); setExKcal('');
   };
 
-  const runSearch = async (query: string) => {
+  /**
+   * 타이핑 중에는 로컬 결과를 즉시 보여주고, 250ms 디바운스 뒤 foodDatabase 결과로 교체한다.
+   * 순번 가드: 검색어가 바뀐 뒤 늦게 도착한 옛 응답은 버린다.
+   */
+  const runSearch = (query: string) => {
     setSearchQuery(query);
-    if (!query.trim()) {
+    const seq = ++searchSeqRef.current;
+    if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
+    const trimmed = query.trim();
+    if (!trimmed) {
       setSearchResults([]);
       setSearchSource('');
+      setSearching(false);
       return;
     }
-    try {
-      const result = await foodDatabase.search(query.trim());
-      setSearchResults(result.items);
-      setSearchSource(
-        result.source === 'mfds'
-          ? '식약처 식품영양성분DB 결과예요.'
-          : '내장 음식 데이터 추정치예요. 식약처 DB 키를 연결하면 실제 값으로 바뀌어요.',
-      );
-    } catch {
-      setSearchResults([]);
-      setSearchSource('검색에 실패했어요. 직접 입력으로 기록할 수 있어요.');
-    }
+    const localResults = searchFoods(trimmed);
+    setSearchResults(localResults);
+    setSearching(true);
+    setSearchSource('찾는 중…');
+    searchTimerRef.current = setTimeout(async () => {
+      try {
+        const result = await foodDatabase.search(trimmed);
+        if (searchSeqRef.current !== seq) return;
+        setSearchResults(result.items);
+        setSearchSource(
+          result.source === 'mfds'
+            ? '식약처 식품영양성분DB 결과예요.'
+            : '내장 음식 데이터 추정치예요. 식약처 DB 키를 연결하면 실제 값으로 바뀌어요.',
+        );
+      } catch {
+        if (searchSeqRef.current !== seq) return;
+        if (localResults.length > 0) {
+          // 이미 보여준 로컬 결과는 유지하고 출처만 알린다.
+          setSearchSource('검색에 실패해 내장 음식 데이터 결과를 보여줘요.');
+        } else {
+          setSearchResults([]);
+          setSearchSource('검색에 실패했어요. 직접 입력으로 기록할 수 있어요.');
+        }
+      } finally {
+        if (searchSeqRef.current === seq) setSearching(false);
+      }
+    }, 250);
   };
 
   const selectFood = (food: FoodItem) => {
@@ -371,6 +487,8 @@ export default function App() {
     setMealName(food.name);
     setMealKcal(String(scaled.kcal));
     setMealProtein(String(scaled.proteinG));
+    // 양 칩 기본값은 그 음식을 마지막으로 먹은 양(없으면 보통).
+    setPortion(lastPortionFor(food.name) ?? '보통');
     setPendingNutrients({
       carbsG: scaled.carbsG, fatG: scaled.fatG, sodiumMg: scaled.sodiumMg,
       source: food.source,
@@ -650,10 +768,31 @@ export default function App() {
                 {searchSource ? <Text style={styles.footnote}>{searchSource}</Text> : null}
                 {searchQuery.trim() === '' ? (
                   <View>
-                    <Text style={styles.sub}>자주 먹는 음식</Text>
+                    {frequentFoods.length > 0 ? (
+                      <View>
+                        <Text style={styles.sub}>
+                          자주 먹는 음식 · 누르면 지난번 값 그대로 {mealLabel}으로 바로 기록돼요
+                        </Text>
+                        <View style={styles.chipRow}>
+                          {frequentFoods.map(({ latest }) => (
+                            <Pressable key={latest.name} accessibilityRole="button"
+                              accessibilityLabel={`${latest.name} ${mealLabel}으로 바로 기록`}
+                              onPress={() => recordFrequent(latest)}
+                              style={[styles.chip, styles.chipQuickRecord]}>
+                              <Text style={[styles.chipText, styles.chipQuickRecordText]}>
+                                {latest.name} {latest.kcal.toLocaleString()}kcal
+                                {latest.portion && latest.portion !== '보통' ? ` · ${latest.portion} 양` : ''}
+                              </Text>
+                            </Pressable>
+                          ))}
+                        </View>
+                      </View>
+                    ) : null}
+                    <Text style={styles.sub}>빠른 선택</Text>
                     <View style={styles.chipRow}>
                       {QUICK_FOODS.map((food) => (
                         <Pressable key={food.id} accessibilityRole="button"
+                          accessibilityLabel={`${food.name} 선택`}
                           onPress={() => selectFood(food)} style={styles.chip}>
                           <Text style={styles.chipText}>{food.name} {food.kcal}kcal</Text>
                         </Pressable>
@@ -661,21 +800,36 @@ export default function App() {
                     </View>
                   </View>
                 ) : null}
-                {searchResults.map((food) => (
-                  <Pressable key={food.id} accessibilityRole="button"
-                    accessibilityLabel={`${food.name} 선택`}
-                    onPress={() => selectFood(food)} style={styles.recordRow}>
-                    <View style={styles.recordBody}>
-                      <Text style={styles.recordTitle}>{food.name}</Text>
-                      <Text style={styles.sub}>
-                        {food.servingLabel} · {food.kcal.toLocaleString()}kcal · 단백질 {food.proteinG}g
-                        {' '}· 탄수화물 {food.carbsG}g · 지방 {food.fatG}g · 나트륨 {food.sodiumMg.toLocaleString()}mg
-                      </Text>
+                {searchResults.map((food) => {
+                  const lastPortion = lastPortionFor(food.name);
+                  return (
+                    <View key={food.id} style={styles.recordRow}>
+                      <Pressable accessibilityRole="button"
+                        accessibilityLabel={`${food.name} 선택`}
+                        onPress={() => selectFood(food)} style={styles.recordBody}>
+                        <Text style={styles.recordTitle}>{food.name}</Text>
+                        <Text style={styles.sub}>
+                          {food.servingLabel} · {food.kcal.toLocaleString()}kcal · 단백질 {food.proteinG}g
+                          {' '}· 탄수화물 {food.carbsG}g · 지방 {food.fatG}g
+                          {food.sodiumMg !== undefined ? ` · 나트륨 ${food.sodiumMg.toLocaleString()}mg` : ''}
+                          {lastPortion && lastPortion !== '보통'
+                            ? ` · 바로 기록은 지난번 ${lastPortion} 양으로 해요` : ''}
+                        </Text>
+                      </Pressable>
+                      <Pressable accessibilityRole="button"
+                        accessibilityLabel={`${food.name} 선택`}
+                        onPress={() => selectFood(food)} style={styles.textButton}>
+                        <Text style={styles.textButtonLabel}>선택</Text>
+                      </Pressable>
+                      <Pressable accessibilityRole="button"
+                        accessibilityLabel={`${food.name} ${mealLabel}으로 바로 기록`}
+                        onPress={() => recordFoodNow(food)} style={styles.quickRecordButton}>
+                        <Text style={styles.quickRecordButtonText}>바로 기록</Text>
+                      </Pressable>
                     </View>
-                    <Text style={styles.textButtonLabel}>선택</Text>
-                  </Pressable>
-                ))}
-                {searchQuery.trim() !== '' && searchResults.length === 0 ? (
+                  );
+                })}
+                {searchQuery.trim() !== '' && !searching && searchResults.length === 0 ? (
                   <Text style={styles.empty}>검색 결과가 없어요. 직접 입력으로 기록해 주세요.</Text>
                 ) : null}
               </View>
@@ -1056,6 +1210,11 @@ const styles = StyleSheet.create({
   chipSelected: { backgroundColor: COLORS.green, borderColor: COLORS.green },
   chipText: { fontSize: 15, color: COLORS.ink },
   chipTextSelected: { color: '#FFFFFF', fontWeight: '700' },
+  // 폼 채우기 칩과 구분되는 원탭 기록 칩(자주 먹는 음식).
+  chipQuickRecord: { backgroundColor: COLORS.greenSoft, borderColor: COLORS.green },
+  chipQuickRecordText: { color: COLORS.green, fontWeight: '700' },
+  quickRecordButton: { minHeight: 48, paddingHorizontal: 14, borderRadius: 24, backgroundColor: COLORS.green, alignItems: 'center', justifyContent: 'center', marginLeft: 4 },
+  quickRecordButtonText: { color: '#FFFFFF', fontSize: 14, fontWeight: '700' },
   fieldRow: { flexDirection: 'row', gap: 12, marginTop: 6 },
   field: { flex: 1, minWidth: 0 },
   fieldLabel: { fontSize: 13, color: COLORS.sub, marginBottom: 6 },
