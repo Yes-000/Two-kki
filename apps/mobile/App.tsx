@@ -2,7 +2,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as ImagePicker from 'expo-image-picker';
 import { StatusBar } from 'expo-status-bar';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Image, Modal, Platform, Pressable, ScrollView, Share, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Image, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, Share, StyleSheet, Text, TextInput, View } from 'react-native';
 import {
   convertNutritionLabel,
   scaleFood,
@@ -902,7 +902,9 @@ export default function App() {
 
         <Modal visible={sheetOpen} animationType="slide" transparent
           onRequestClose={() => setSheetOpen(false)}>
-          <View style={styles.sheetBackdrop}>
+          <KeyboardAvoidingView
+            behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+            style={styles.sheetBackdrop}>
             <Pressable accessibilityRole="button" accessibilityLabel="기록 닫기"
               style={styles.sheetBackdropTouch} onPress={() => setSheetOpen(false)} />
             <View style={styles.sheet}>
@@ -1131,7 +1133,7 @@ export default function App() {
                 )}
               </ScrollView>
             </View>
-          </View>
+          </KeyboardAvoidingView>
         </Modal>
 
         {tab === '체중' ? (
