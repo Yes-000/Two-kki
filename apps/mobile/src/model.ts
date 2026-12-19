@@ -1,11 +1,17 @@
 import {
   assessWeightTrend,
+  dailyPlan,
   dailyTarget,
   estimateBmr,
   exerciseFocus,
+  nextWorkingWeight,
   planNextTwoMeals,
   type ActivityLevel,
   type BodyRegion,
+  type DailyPlan,
+  type Equipment,
+  type ExperienceLevel,
+  type TrainingDaysPerWeek,
   type ExerciseFocus,
   type Goal,
   type MealSlot,
@@ -89,6 +95,7 @@ export function buildExportPayload(state: {
   weights: WeightRecord[];
   inbodies: InBodyRecord[];
   exercises: ExerciseRecord[];
+  performances?: PerformanceRecord[];
   consent: HealthConsent | null;
 }): string {
   const stripPhoto = <T extends { photoUri?: string }>(item: T) => ({
@@ -105,6 +112,7 @@ export function buildExportPayload(state: {
       체중기록: state.weights,
       인바디기록: state.inbodies.map(stripPhoto),
       운동기록: state.exercises,
+      수행기록: state.performances ?? [],
     },
     null,
     2,
@@ -405,4 +413,91 @@ export function todayRoutine(inbody: InBodyRecord | null): { focus: ExerciseFocu
     prescription: '10분 · 숨이 약간 찰 정도',
   });
   return { focus, items };
+}
+
+/** 루틴 설정. 기본은 3분할 주 5일(월 가슴·어깨전면·삼두 … 금 등·어깨후면·이두). */
+export interface RoutineSettings {
+  daysPerWeek: TrainingDaysPerWeek;
+  experience: ExperienceLevel;
+  equipment: Equipment;
+}
+
+export const DEFAULT_ROUTINE_SETTINGS: RoutineSettings = {
+  daysPerWeek: 5,
+  experience: 'beginner',
+  equipment: 'gym',
+};
+
+/** 종목 수행 기록. 다음 무게는 이 기록의 이중 점진으로 정한다. */
+export interface PerformanceRecord {
+  id: string;
+  dateKey: string;
+  exercise: string;
+  weightKg: number;
+  reps: number;
+  /** RIR: 몇 개 더 할 수 있었는지 */
+  repsInReserve: number;
+  createdAt: number;
+}
+
+/** JS getDay(일=0)를 월=1 … 일=7로 바꾼다. */
+export function weekdayOf(dateKey: string): number {
+  const day = new Date(`${dateKey}T00:00:00`).getDay();
+  return day === 0 ? 7 : day;
+}
+
+/**
+ * 오늘의 루틴·주간 분할·목적별 식단 목표·추세 조정 이유.
+ * 인바디가 있으면 제지방량 BMR과 부위별 약점, 체중 추세가 쌓이면
+ * 칼로리·볼륨 피드백까지 반영한다. 기록이 기초라는 원칙 그대로다.
+ */
+export function buildRoutineView(input: {
+  profile: Profile;
+  inbody: InBodyRecord | null;
+  weights: WeightRecord[];
+  meals: MealRecord[];
+  dateKey: string;
+  settings: RoutineSettings;
+}): DailyPlan {
+  const bmr = estimateBmr({
+    ...input.profile,
+    leanBodyMassKg: input.inbody ? leanBodyMassOf(input.inbody) : undefined,
+  });
+  const weightView = buildWeightView(input.weights, input.meals, input.dateKey);
+  const latestWeight = [...input.weights].sort((a, b) => b.createdAt - a.createdAt)[0];
+  return dailyPlan({
+    sex: input.profile.sex,
+    weightKg: latestWeight?.weightKg ?? input.profile.weightKg,
+    bmrKcal: bmr.kcal,
+    activityLevel: input.profile.activityLevel,
+    goal: input.profile.goal,
+    experience: input.settings.experience,
+    equipment: input.settings.equipment,
+    daysPerWeek: input.settings.daysPerWeek,
+    segmental: input.inbody?.segmental,
+    trendKgPerWeek: weightView.trend.trendKgPerWeek,
+    trendEligible: weightView.trend.eligible,
+    weekday: weekdayOf(input.dateKey),
+  });
+}
+
+/** 최근 수행 기록 기준 다음 무게 제안. 기록이 없으면 null(보정 세트 안내). */
+export function nextWeightSuggestion(
+  performances: PerformanceRecord[],
+  exercise: string,
+  targetReps: number,
+): { nextWeightKg: number; reason: string } | null {
+  const last = performances
+    .filter((p) => p.exercise === exercise)
+    .sort((a, b) => b.createdAt - a.createdAt)[0];
+  if (!last) return null;
+  const lowerBody = /스쿼트|레그|데드리프트|카프/.test(exercise);
+  const result = nextWorkingWeight({
+    lastWeightKg: last.weightKg,
+    repsDone: last.reps,
+    targetReps,
+    repsInReserve: last.repsInReserve,
+    incrementKg: lowerBody ? 5 : 2.5,
+  });
+  return { nextWeightKg: result.nextWeightKg, reason: result.reason };
 }

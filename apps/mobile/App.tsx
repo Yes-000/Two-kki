@@ -7,8 +7,13 @@ import {
   convertNutritionLabel,
   scaleFood,
   searchFoods,
+  EQUIPMENT_LABELS,
+  EXPERIENCE_LABELS,
   type ActivityLevel,
+  type Equipment,
+  type ExperienceLevel,
   type FoodItem,
+  type TrainingDaysPerWeek,
   type Goal,
   type Sex,
 } from '../../packages/domain/src/index.ts';
@@ -26,11 +31,13 @@ import {
   missingMealLabels,
   sourceReliability,
   HEALTH_CONSENT_VERSION,
+  buildRoutineView,
   buildWeightView,
+  DEFAULT_ROUTINE_SETTINGS,
   leanBodyMassOf,
   menuSuggestions,
+  nextWeightSuggestion,
   todayKey,
-  todayRoutine,
   PORTION_FACTOR,
   type ExerciseRecord,
   type HealthConsent,
@@ -38,8 +45,10 @@ import {
   type MealLabel,
   type MealRecord,
   type MealSituation,
+  type PerformanceRecord,
   type Portion,
   type Profile,
+  type RoutineSettings,
   type WeightRecord,
 } from './src/model';
 
@@ -88,6 +97,8 @@ interface StoredState {
   consent?: HealthConsent | null;
   hideKcal?: boolean;
   skippedMeals?: Array<{ dateKey: string; label: MealLabel }>;
+  routineSettings?: RoutineSettings;
+  performances?: PerformanceRecord[];
   prevRanges?: Record<string, { min: number; max: number }>;
 }
 
@@ -192,6 +203,13 @@ export default function App() {
   const [snoozedMissing, setSnoozedMissing] = useState<string[]>([]);
   const [prevRanges, setPrevRanges] = useState<Record<string, { min: number; max: number }>>({});
   const [situation, setSituation] = useState<MealSituation>('집밥');
+  const [routineSettings, setRoutineSettings] = useState<RoutineSettings>(DEFAULT_ROUTINE_SETTINGS);
+  const [performances, setPerformances] = useState<PerformanceRecord[]>([]);
+  const [perfExercise, setPerfExercise] = useState('');
+  const [perfWeight, setPerfWeight] = useState('');
+  const [perfReps, setPerfReps] = useState('');
+  const [perfRir, setPerfRir] = useState('');
+  const [perfError, setPerfError] = useState('');
   const [showOnboardingDetails, setShowOnboardingDetails] = useState(false);
 
   useEffect(() => {
@@ -210,6 +228,8 @@ export default function App() {
           setHideKcal(stored.hideKcal ?? false);
           setSkippedMeals(stored.skippedMeals ?? []);
           setPrevRanges(stored.prevRanges ?? {});
+          setRoutineSettings(stored.routineSettings ?? DEFAULT_ROUTINE_SETTINGS);
+          setPerformances(stored.performances ?? []);
         }
       })
       .catch(() => undefined)
@@ -221,9 +241,10 @@ export default function App() {
     const stored: StoredState = {
       profile, records, weights, inbodies, exercises, draftPhotoUri,
       draftInbodyPhotoUri, consent, hideKcal, skippedMeals, prevRanges,
+      routineSettings, performances,
     };
     AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(stored)).catch(() => undefined);
-  }, [loaded, profile, records, weights, inbodies, exercises, draftPhotoUri, draftInbodyPhotoUri, consent, hideKcal, skippedMeals, prevRanges]);
+  }, [loaded, profile, records, weights, inbodies, exercises, draftPhotoUri, draftInbodyPhotoUri, consent, hideKcal, skippedMeals, prevRanges, routineSettings, performances]);
 
   useEffect(() => () => {
     if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
@@ -256,7 +277,15 @@ export default function App() {
     () => buildWeightView(weights, records, dateKey),
     [weights, records, dateKey],
   );
-  const routine = useMemo(() => todayRoutine(latestInbody), [latestInbody]);
+  const routinePlan = useMemo(
+    () => (profile
+      ? buildRoutineView({
+          profile, inbody: latestInbody, weights, meals: records, dateKey,
+          settings: routineSettings,
+        })
+      : null),
+    [profile, latestInbody, weights, records, dateKey, routineSettings],
+  );
 
   /**
    * 자주 먹는 음식: 이름별 빈도순(같으면 최근순) 상위 8개.
@@ -463,6 +492,20 @@ export default function App() {
     setExName(''); setExMinutes(''); setExKcal('');
   };
 
+  const addPerformance = () => {
+    const weightKg = Number(perfWeight); const reps = Number(perfReps);
+    const repsInReserve = Number(perfRir);
+    if (!perfExercise.trim() || !(weightKg > 0) || !(reps > 0) || !(repsInReserve >= 0)) {
+      setPerfError('종목·무게·횟수·여유 횟수(RIR)를 입력해 주세요.'); return;
+    }
+    setPerfError('');
+    setPerformances((prev) => [...prev, {
+      id: `${Date.now()}`, dateKey, exercise: perfExercise.trim(),
+      weightKg, reps, repsInReserve, createdAt: Date.now(),
+    }]);
+    setPerfWeight(''); setPerfReps(''); setPerfRir('');
+  };
+
   /**
    * 타이핑 중에는 로컬 결과를 즉시 보여주고, 250ms 디바운스 뒤 foodDatabase 결과로 교체한다.
    * 순번 가드: 검색어가 바뀐 뒤 늦게 도착한 옛 응답은 버린다.
@@ -599,7 +642,7 @@ export default function App() {
   };
 
   const exportData = async () => {
-    const text = buildExportPayload({ profile, records, weights, inbodies, exercises, consent });
+    const text = buildExportPayload({ profile, records, weights, inbodies, exercises, performances, consent });
     setExportText(text);
     try {
       await Share.share({ title: '다음두끼 기록 내보내기', message: text });
@@ -614,6 +657,8 @@ export default function App() {
     setWeights([]);
     setInbodies([]);
     setExercises([]);
+    setPerformances([]);
+    setRoutineSettings(DEFAULT_ROUTINE_SETTINGS);
     setDraftPhotoUri(null);
     setDraftInbodyPhotoUri(null);
     setConsent(null);
@@ -1202,23 +1247,115 @@ export default function App() {
               <Text style={styles.sub}>결과지 숫자를 입력하면 기초대사량 계산과 운동 추천에 반영돼요.</Text>
             )}
 
-            <Text style={styles.sectionLabel}>오늘 루틴</Text>
-            {routine.focus && routine.focus.weakRegions.length > 0 ? (
-              <Text style={styles.sub}>
-                약한 부위: {routine.focus.weakRegions.map((w) => `${w.label} ${w.percentOfStandard}%`).join(' · ')}
-                {routine.focus.imbalances.length > 0
-                  ? ` · 좌우 차이 ${routine.focus.imbalances.map((i) => `${i.pair} ${i.differencePercent}%p`).join(' · ')}`
-                  : ''}
-              </Text>
-            ) : null}
-            {routine.items.map((item) => (
-              <View key={`${item.regionLabel}-${item.exercise}`} style={styles.card}>
-                <Text style={styles.cardLabel}>{item.regionLabel}</Text>
-                <Text style={styles.cardTitle}>{item.exercise}</Text>
-                <Text style={styles.sub}>{item.prescription}</Text>
+            <Text style={styles.sectionLabel}>루틴 설정</Text>
+            <Text style={styles.sub}>기본은 3분할 주 5일이에요. 월 가슴·어깨 전면·삼두, 화 등·어깨 후면·이두, 수 하체·어깨 측면, 목·금 반복, 주말 휴식이에요.</Text>
+            <Chips
+              options={([3, 4, 5] as TrainingDaysPerWeek[]).map((d) => ({ value: String(d), label: `주 ${d}일` }))}
+              value={String(routineSettings.daysPerWeek)}
+              onChange={(v) => setRoutineSettings((prev) => ({ ...prev, daysPerWeek: Number(v) as TrainingDaysPerWeek }))}
+            />
+            <Chips
+              options={(Object.keys(EXPERIENCE_LABELS) as ExperienceLevel[]).map((k) => ({ value: k, label: EXPERIENCE_LABELS[k] }))}
+              value={routineSettings.experience}
+              onChange={(v) => setRoutineSettings((prev) => ({ ...prev, experience: v }))}
+            />
+            <Chips
+              options={(Object.keys(EQUIPMENT_LABELS) as Equipment[]).map((k) => ({ value: k, label: EQUIPMENT_LABELS[k] }))}
+              value={routineSettings.equipment}
+              onChange={(v) => setRoutineSettings((prev) => ({ ...prev, equipment: v }))}
+            />
+
+            {routinePlan ? (
+              <View>
+                <Text style={styles.sectionLabel}>목적별 식단 목표</Text>
+                <View style={styles.card}>
+                  <Text style={styles.cardTitle}>
+                    하루 {routinePlan.nutrition.targetKcal.toLocaleString()}kcal · 단백질 {routinePlan.nutrition.proteinG}g
+                  </Text>
+                  <Text style={styles.sub}>
+                    탄수화물 {routinePlan.nutrition.carbsG}g · 지방 {routinePlan.nutrition.fatG}g · 유지 칼로리 추정 {routinePlan.nutrition.maintenanceKcal.toLocaleString()}kcal
+                    {routinePlan.nutrition.feedback.kcalAdjustment !== 0
+                      ? ` · 추세 조정 ${routinePlan.nutrition.feedback.kcalAdjustment > 0 ? '+' : ''}${routinePlan.nutrition.feedback.kcalAdjustment}kcal 반영`
+                      : ''}
+                  </Text>
+                  <Text style={styles.sub}>{routinePlan.nutrition.feedback.reason}</Text>
+                  <Text style={styles.sub}>{routinePlan.methodNote}</Text>
+                </View>
+
+                <Text style={styles.sectionLabel}>오늘 루틴 · {routinePlan.today.weekdayLabel}요일 {routinePlan.today.title}</Text>
+                {routinePlan.weakSummary ? <Text style={styles.sub}>{routinePlan.weakSummary}</Text> : null}
+                {routinePlan.today.exercises.length === 0 ? (
+                  <View style={styles.card}>
+                    <Text style={styles.cardTitle}>오늘은 휴식일이에요</Text>
+                    <Text style={styles.sub}>{routinePlan.today.cardio}. 근육은 쉴 때 자라요.</Text>
+                  </View>
+                ) : routinePlan.today.exercises.map((item) => {
+                  const suggestion = nextWeightSuggestion(performances, item.name, item.repRange[1]);
+                  return (
+                    <Pressable key={item.name} accessibilityRole="button"
+                      accessibilityLabel={`${item.name} 수행 기록 입력`}
+                      onPress={() => setPerfExercise(item.name)} style={styles.card}>
+                      <Text style={styles.cardLabel}>{item.muscle}{item.weakRegionBonus ? ' · 약한 부위 세트 추가' : ''}</Text>
+                      <Text style={styles.cardTitle}>{item.name}</Text>
+                      <Text style={styles.sub}>
+                        {item.sets}세트 · {item.repRange[0]}~{item.repRange[1]}회 · 휴식 {item.restSec}초
+                        {item.startWeightKg
+                          ? `\n시작 무게 범위 ${item.startWeightKg.min}~${item.startWeightKg.max}kg (보정 세트로 확정해요)`
+                          : '\n맨몸으로 시작해요'}
+                        {suggestion ? `\n지난 기록 기준 다음 무게 ${suggestion.nextWeightKg}kg · ${suggestion.reason}` : ''}
+                      </Text>
+                      <Text style={styles.sub}>{item.note}</Text>
+                    </Pressable>
+                  );
+                })}
+                <Text style={styles.sub}>마무리: {routinePlan.today.cardio}</Text>
+                <Text style={styles.footnote}>시작 무게는 인바디·체중 기준 대략적인 범위예요. 첫 세트는 가볍게 시작해 2~3개 더 할 수 있을 때 멈추는 지점(RIR 2~3)에서 실제 무게를 확정해요. 통증이나 어지럼이 있으면 중단해요.</Text>
+
+                <Text style={styles.sectionLabel}>주간 분할표</Text>
+                {routinePlan.week.map((day) => (
+                  <View key={day.weekday} style={styles.recordRow}>
+                    <View style={styles.recordBody}>
+                      <Text style={styles.recordTitle}>{day.weekdayLabel}요일 · {day.title}</Text>
+                      <Text style={styles.sub}>
+                        {day.exercises.length > 0
+                          ? day.exercises.map((e) => e.name).join(' · ')
+                          : day.cardio}
+                      </Text>
+                    </View>
+                  </View>
+                ))}
+
+                <Text style={styles.sectionLabel}>종목 수행 기록</Text>
+                <Text style={styles.sub}>위 종목 카드를 누르면 이름이 채워져요. 기록하면 다음 무게를 이중 점진으로 제안해요.</Text>
+                <TextInput value={perfExercise} onChangeText={setPerfExercise}
+                  placeholder="종목 이름 (예: 바벨 벤치프레스)" placeholderTextColor={COLORS.sub}
+                  style={styles.textInput} accessibilityLabel="수행 종목" />
+                <View style={styles.fieldRow}>
+                  <NumberField label="무게" value={perfWeight} onChange={setPerfWeight} suffix="kg" />
+                  <NumberField label="횟수" value={perfReps} onChange={setPerfReps} suffix="회" />
+                  <NumberField label="여유(RIR)" value={perfRir} onChange={setPerfRir} suffix="개" />
+                </View>
+                {perfError ? <Text style={styles.error}>{perfError}</Text> : null}
+                <Pressable accessibilityRole="button" onPress={addPerformance} style={styles.primaryButton}>
+                  <Text style={styles.primaryButtonText}>수행 기록 저장하기</Text>
+                </Pressable>
+                <View style={styles.timeline}>
+                  {performances.filter((x) => x.dateKey === dateKey).map((x) => (
+                    <View key={x.id} style={styles.recordRow}>
+                      <View style={styles.recordBody}>
+                        <Text style={styles.recordTitle}>{x.exercise}</Text>
+                        <Text style={styles.sub}>{x.weightKg}kg · {x.reps}회 · 여유 {x.repsInReserve}개</Text>
+                      </View>
+                      <Pressable accessibilityRole="button" accessibilityLabel={`${x.exercise} 수행 기록 삭제`}
+                        onPress={() => setPerformances((prev) => prev.filter((y) => y.id !== x.id))}
+                        style={styles.textButton}>
+                        <Text style={styles.deleteLabel}>삭제</Text>
+                      </Pressable>
+                    </View>
+                  ))}
+                </View>
               </View>
-            ))}
-            <Text style={styles.footnote}>무게는 가볍게 시작해 여유를 보고 조금씩 올려요. 통증이나 어지럼이 있으면 중단해요.</Text>
+            ) : null}
 
             <Text style={styles.sectionLabel}>운동 기록하기</Text>
             <Text style={styles.sub}>기록하면 추정 소모의 절반까지 다음 두 끼니에 반영돼요. 운동 안 한 날 식사를 줄이지는 않아요.</Text>

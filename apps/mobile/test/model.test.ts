@@ -2,7 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildDayView,
+  buildRoutineView,
+  DEFAULT_ROUTINE_SETTINGS,
   menuSuggestions,
+  nextWeightSuggestion,
+  weekdayOf,
   missingMealLabels,
   sourceReliability,
   type MealRecord,
@@ -55,4 +59,32 @@ test('출처별 신뢰도를 구분한다', () => {
   assert.equal(sourceReliability('내장 음식 데이터').label, '추정치');
   assert.equal(sourceReliability('AI 사진 분석').label, '신뢰도 낮음');
   assert.equal(sourceReliability('직접 입력').label, '사용자 확인');
+});
+
+test('루틴 뷰: 요일 분할과 목적별 식단 목표를 함께 준다', () => {
+  // 2026-12-21은 월요일
+  assert.equal(weekdayOf('2026-12-21'), 1);
+  const plan = buildRoutineView({
+    profile: { ...profile, goal: 'gain', resistanceTraining: true },
+    inbody: {
+      id: 'ib', dateKey: '2026-12-20', weightKg: 60, skeletalMuscleKg: 24,
+      bodyFatPercent: 22, createdAt: 1,
+      segmental: { leftArm: 88, rightArm: 96, trunk: 100, leftLeg: 100, rightLeg: 100 },
+    },
+    weights: [], meals: [], dateKey: '2026-12-21',
+    settings: DEFAULT_ROUTINE_SETTINGS,
+  });
+  assert.equal(plan.today.kind, 'push');
+  assert.equal(plan.week[2].kind, 'legs');
+  assert.ok(plan.nutrition.targetKcal > plan.nutrition.maintenanceKcal);
+  assert.match(plan.weakSummary ?? '', /왼팔 88%/);
+});
+
+test('수행 기록이 있으면 다음 무게를 이중 점진으로 제안한다', () => {
+  const suggestion = nextWeightSuggestion(
+    [{ id: 'p', dateKey: '2026-12-20', exercise: '바벨 벤치프레스', weightKg: 40, reps: 12, repsInReserve: 3, createdAt: 1 }],
+    '바벨 벤치프레스', 12,
+  );
+  assert.equal(suggestion?.nextWeightKg, 42.5);
+  assert.equal(nextWeightSuggestion([], '바벨 벤치프레스', 12), null);
 });
