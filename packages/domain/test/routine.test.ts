@@ -159,3 +159,108 @@ test("맨몸 장비에서는 무게 범위를 제시하지 않는다", () => {
   assert.ok(mon.exercises.length > 0);
   assert.ok(mon.exercises.every((e) => e.startWeightKg === null));
 });
+
+test("성별·연령 계수: 입문 여성 벤치 시작 무게가 남성보다 낮다", () => {
+  const male = startWeightRange({ bodyweightRatio: 0.45, weightKg: 60, experience: "beginner", sex: "male", ageYears: 25 });
+  const female = startWeightRange({ bodyweightRatio: 0.45, weightKg: 60, experience: "beginner", sex: "female", ageYears: 25 });
+  assert.ok(female.max < male.min, `female ${female.min}~${female.max}, male ${male.min}~${male.max}`);
+  assert.ok(female.max <= 20);
+  const older = startWeightRange({ bodyweightRatio: 0.45, weightKg: 60, experience: "beginner", sex: "male", ageYears: 55 });
+  assert.ok(older.max < male.max);
+});
+
+test("무게 단위 라벨: 바벨 총중량·덤벨 한쪽·머신 스택 구분", () => {
+  const push = routineForWeekday(base, 1);
+  assert.equal(push.exercises.find((e) => e.name === "바벨 벤치프레스")!.weightUnitLabel, "바벨 총중량(봉 포함)");
+  assert.equal(push.exercises.find((e) => e.name === "인클라인 덤벨 프레스")!.weightUnitLabel, "덤벨 한쪽 무게");
+  const legs = routineForWeekday(base, 3);
+  assert.equal(legs.exercises.find((e) => e.name === "레그 프레스")!.weightUnitLabel, "머신 스택 무게");
+  assert.ok(legs.exercises.some((e) => e.name === "레그 컬"));
+  const pull = routineForWeekday(base, 2);
+  assert.ok(pull.exercises.some((e) => e.name === "루마니안 데드리프트"));
+});
+
+test("세트 상한: 보너스가 겹쳐도 종목당 5세트, 약한 부위 보너스는 최대 2종목", () => {
+  const week = weeklySplit({
+    goal: "gain", experience: "advanced", equipment: "gym", daysPerWeek: 5, weightKg: 80,
+    segmental: { leftArm: 80, rightArm: 80, trunk: 80, leftLeg: 80, rightLeg: 80 },
+    volumeAdjustment: 1,
+  });
+  for (const day of week) {
+    assert.ok(day.exercises.every((e) => e.sets <= 5));
+    assert.ok(day.exercises.filter((e) => e.weakRegionBonus).length <= 2);
+  }
+});
+
+test("굴리는 방식: 하체가 다음 운동일로 돌아오고, 놓치면 밀린다", () => {
+  // 수요일 하체 완료 후 nextSplit=push인 목요일: 목 가슴, 금 등, 다음 월 하체 예상
+  const thu = weeklySplit({ ...base, todayWeekday: 4, nextSplit: "push" });
+  assert.deepEqual(thu.map((d) => d.kind), ["push", "pull", "legs", "push", "pull", "rest", "rest"]);
+  // 금요일 등까지 완료, 토요일 기준 nextSplit=legs: 다음 월요일 하체
+  const sat = weeklySplit({ ...base, todayWeekday: 6, nextSplit: "legs" });
+  // 이번 주는 가슴·등·하체·가슴·등이었고, 다음 운동일(다음 주 월요일)이 하체다
+  assert.deepEqual(sat.map((d) => d.kind), ["push", "pull", "legs", "push", "pull", "rest", "rest"]);
+  // 수요일 하체를 놓쳐 목요일에도 nextSplit=legs면 목요일이 하체로 밀린다
+  const missed = weeklySplit({ ...base, todayWeekday: 4, nextSplit: "legs" });
+  assert.equal(missed[3]!.kind, "legs");
+  assert.equal(missed[4]!.kind, "push");
+});
+
+test("주 2~6일: 일수에 맞게 분할이 굴러간다", () => {
+  const kinds = (days: 2 | 3 | 4 | 5 | 6) =>
+    weeklySplit({ ...base, daysPerWeek: days, todayWeekday: 1, nextSplit: "push" })
+      .filter((d) => d.kind !== "rest").map((d) => d.kind);
+  assert.deepEqual(kinds(2), ["push", "pull"]);
+  assert.deepEqual(kinds(3), ["push", "pull", "legs"]);
+  assert.deepEqual(kinds(4), ["push", "pull", "legs", "push"]);
+  assert.deepEqual(kinds(5), ["push", "pull", "legs", "push", "pull"]);
+  assert.deepEqual(kinds(6), ["push", "pull", "legs", "push", "pull", "legs"]);
+  // 주 2일에서 다음 분할이 legs면 그 주에 하체가 들어온다
+  const two = weeklySplit({ ...base, daysPerWeek: 2, todayWeekday: 1, nextSplit: "legs" });
+  assert.deepEqual(two.filter((d) => d.kind !== "rest").map((d) => d.kind), ["legs", "push"]);
+});
+
+test("준비도·통증: 근육통이면 볼륨·무게 하향, 통증 종목은 대안/제외", () => {
+  const normal = routineForWeekday(base, 1);
+  const sore = routineForWeekday({ ...base, readiness: "sore" }, 1);
+  assert.ok(sore.exercises[0]!.sets < normal.exercises[0]!.sets + 1);
+  assert.ok(sore.exercises[0]!.startWeightKg!.max <= normal.exercises[0]!.startWeightKg!.max);
+  const shoulderPain = routineForWeekday({ ...base, painAreas: ["shoulder"] }, 1);
+  assert.ok(shoulderPain.exercises.some((e) => e.substitutedForPain));
+  assert.ok(!shoulderPain.exercises.some((e) => e.name === "바벨 벤치프레스"));
+  const kneePain = routineForWeekday({ ...base, painAreas: ["knee"] }, 3);
+  assert.ok(kneePain.excluded.length > 0 || kneePain.exercises.some((e) => e.substitutedForPain));
+});
+
+test("식단 매크로: 제지방 기준 단백질, 합이 목표 칼로리를 넘지 않는다", () => {
+  const plan = nutritionPlan({
+    sex: "female", weightKg: 90, heightCm: 160, bmrKcal: 1500,
+    activityLevel: "sedentary", goal: "lose", resistanceTraining: true,
+    trendKgPerWeek: 0, trendEligible: false,
+  });
+  assert.ok(plan.proteinG * 4 + plan.fatG * 9 + plan.carbsG * 4 <= plan.targetKcal);
+  assert.ok(plan.carbsG >= 0);
+  assert.match(plan.proteinBasis, /목표체중/);
+  const lean = nutritionPlan({
+    sex: "female", weightKg: 90, heightCm: 160, leanBodyMassKg: 50, bmrKcal: 1500,
+    activityLevel: "sedentary", goal: "lose", resistanceTraining: true,
+    trendKgPerWeek: 0, trendEligible: false,
+  });
+  assert.match(lean.proteinBasis, /제지방량/);
+  assert.equal(lean.proteinG, 120); // 50kg × 2.4
+  assert.ok(lean.proteinPerMealG > 0);
+});
+
+test("운동일/휴식일 칼로리 분리, 주간 평균 유지", () => {
+  const common = {
+    sex: "male" as const, weightKg: 70, bmrKcal: 1700,
+    activityLevel: "moderate" as const, goal: "maintain" as const,
+    resistanceTraining: true, trendKgPerWeek: 0, trendEligible: false,
+    daysPerWeek: 5 as const,
+  };
+  const training = nutritionPlan({ ...common, isTrainingDay: true });
+  const rest = nutritionPlan({ ...common, isTrainingDay: false });
+  assert.ok(training.targetKcal > rest.targetKcal);
+  const weeklyAvg = (training.trainingDayKcal * 5 + training.restDayKcal * 2) / 7;
+  assert.ok(Math.abs(weeklyAvg - training.baseTargetKcal) <= 2);
+});

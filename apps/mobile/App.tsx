@@ -9,12 +9,17 @@ import {
   searchFoods,
   EQUIPMENT_LABELS,
   EXPERIENCE_LABELS,
+  PAIN_AREA_LABELS,
+  READINESS_LABELS,
+  nextSplitKind,
   type ActivityLevel,
   type Equipment,
   type ExperienceLevel,
   type FoodItem,
   type TrainingDaysPerWeek,
   type Goal,
+  type PainArea,
+  type Readiness,
   type Sex,
 } from '../../packages/domain/src/index.ts';
 import {
@@ -263,20 +268,6 @@ export default function App() {
     () => exercises.filter((e) => e.dateKey === dateKey).reduce((sum, e) => sum + e.extraKcal, 0),
     [exercises, dateKey],
   );
-  const view = useMemo(
-    () => (profile
-      ? buildDayView(profile, records, dateKey, {
-          leanBodyMassKg: latestInbody ? leanBodyMassOf(latestInbody) : undefined,
-          exerciseExtraKcal: todayExerciseKcal,
-          skippedLabels: skippedMeals.filter((x) => x.dateKey === dateKey).map((x) => x.label),
-        })
-      : null),
-    [profile, records, dateKey, latestInbody, todayExerciseKcal, skippedMeals],
-  );
-  const weightView = useMemo(
-    () => buildWeightView(weights, records, dateKey),
-    [weights, records, dateKey],
-  );
   const routinePlan = useMemo(
     () => (profile
       ? buildRoutineView({
@@ -285,6 +276,22 @@ export default function App() {
         })
       : null),
     [profile, latestInbody, weights, records, dateKey, routineSettings],
+  );
+  const view = useMemo(
+    () => (profile
+      ? buildDayView(profile, records, dateKey, {
+          leanBodyMassKg: latestInbody ? leanBodyMassOf(latestInbody) : undefined,
+          exerciseExtraKcal: todayExerciseKcal,
+          skippedLabels: skippedMeals.filter((x) => x.dateKey === dateKey).map((x) => x.label),
+          targetKcalOverride: routinePlan?.nutrition.targetKcal,
+          proteinGOverride: routinePlan?.nutrition.proteinG,
+        })
+      : null),
+    [profile, records, dateKey, latestInbody, todayExerciseKcal, skippedMeals, routinePlan],
+  );
+  const weightView = useMemo(
+    () => buildWeightView(weights, records, dateKey),
+    [weights, records, dateKey],
   );
 
   /**
@@ -642,7 +649,7 @@ export default function App() {
   };
 
   const exportData = async () => {
-    const text = buildExportPayload({ profile, records, weights, inbodies, exercises, performances, consent });
+    const text = buildExportPayload({ profile, records, weights, inbodies, exercises, performances, routineSettings, consent });
     setExportText(text);
     try {
       await Share.share({ title: '다음두끼 기록 내보내기', message: text });
@@ -1248,9 +1255,9 @@ export default function App() {
             )}
 
             <Text style={styles.sectionLabel}>루틴 설정</Text>
-            <Text style={styles.sub}>기본은 3분할 주 5일이에요. 월 가슴·어깨 전면·삼두, 화 등·어깨 후면·이두, 수 하체·어깨 측면, 목·금 반복, 주말 휴식이에요.</Text>
+            <Text style={styles.sub}>3분할(가슴·어깨 전면·삼두 → 등·어깨 후면·이두 → 하체·어깨 측면)을 굴리는 방식이에요. 운동한 날 기준으로 다음 분할로 넘어가고, 놓친 날은 다음 운동일로 밀려요. 일수를 바꾸면 오늘 루틴과 예상 일정이 바로 바뀌어요.</Text>
             <Chips
-              options={([3, 4, 5] as TrainingDaysPerWeek[]).map((d) => ({ value: String(d), label: `주 ${d}일` }))}
+              options={([2, 3, 4, 5, 6] as TrainingDaysPerWeek[]).map((d) => ({ value: String(d), label: `주 ${d}일` }))}
               value={String(routineSettings.daysPerWeek)}
               onChange={(v) => setRoutineSettings((prev) => ({ ...prev, daysPerWeek: Number(v) as TrainingDaysPerWeek }))}
             />
@@ -1265,6 +1272,31 @@ export default function App() {
               onChange={(v) => setRoutineSettings((prev) => ({ ...prev, equipment: v }))}
             />
 
+            <Text style={styles.sectionLabel}>오늘 컨디션</Text>
+            <Chips
+              options={(Object.keys(READINESS_LABELS) as Readiness[]).map((k) => ({ value: k, label: READINESS_LABELS[k] }))}
+              value={routineSettings.readinessDateKey === dateKey ? routineSettings.readiness ?? 'normal' : 'normal'}
+              onChange={(v) => setRoutineSettings((prev) => ({ ...prev, readiness: v, readinessDateKey: dateKey }))}
+            />
+            <Text style={styles.sectionLabel}>통증 부위 (해당 종목은 대안으로 바꿔요)</Text>
+            <View style={styles.chipRow}>
+              {(Object.keys(PAIN_AREA_LABELS) as PainArea[]).map((area) => {
+                const selected = (routineSettings.painAreas ?? []).includes(area);
+                return (
+                  <Pressable key={area} accessibilityRole="button" accessibilityState={{ selected }}
+                    onPress={() => setRoutineSettings((prev) => ({
+                      ...prev,
+                      painAreas: selected
+                        ? (prev.painAreas ?? []).filter((a) => a !== area)
+                        : [...(prev.painAreas ?? []), area],
+                    }))}
+                    style={[styles.chip, selected && styles.chipSelected]}>
+                    <Text style={[styles.chipText, selected && styles.chipTextSelected]}>{PAIN_AREA_LABELS[area]}</Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
             {routinePlan ? (
               <View>
                 <Text style={styles.sectionLabel}>목적별 식단 목표</Text>
@@ -1274,6 +1306,8 @@ export default function App() {
                   </Text>
                   <Text style={styles.sub}>
                     탄수화물 {routinePlan.nutrition.carbsG}g · 지방 {routinePlan.nutrition.fatG}g · 유지 칼로리 추정 {routinePlan.nutrition.maintenanceKcal.toLocaleString()}kcal
+                    {'\n'}{routinePlan.nutrition.isTrainingDay ? '오늘은 운동일' : '오늘은 휴식일'} · 운동일 {routinePlan.nutrition.trainingDayKcal.toLocaleString()}kcal / 휴식일 {routinePlan.nutrition.restDayKcal.toLocaleString()}kcal
+                    {'\n'}단백질은 {routinePlan.nutrition.proteinBasis}, 끼니당 약 {routinePlan.nutrition.proteinPerMealG}g씩 나눠 먹어요. 다음 두 끼 계산에도 이 목표가 들어가요.
                     {routinePlan.nutrition.feedback.kcalAdjustment !== 0
                       ? ` · 추세 조정 ${routinePlan.nutrition.feedback.kcalAdjustment > 0 ? '+' : ''}${routinePlan.nutrition.feedback.kcalAdjustment}kcal 반영`
                       : ''}
@@ -1283,7 +1317,24 @@ export default function App() {
                 </View>
 
                 <Text style={styles.sectionLabel}>오늘 루틴 · {routinePlan.today.weekdayLabel}요일 {routinePlan.today.title}</Text>
+                {routinePlan.readinessNote ? <Text style={styles.sub}>{routinePlan.readinessNote}</Text> : null}
                 {routinePlan.weakSummary ? <Text style={styles.sub}>{routinePlan.weakSummary}</Text> : null}
+                {routinePlan.today.kind !== 'rest' ? (
+                  (routineSettings.completedWorkouts ?? []).some((w) => w.dateKey === dateKey) ? (
+                    <Text style={styles.sub}>오늘 운동 완료로 기록했어요. 다음 운동일은 {routinePlan.nextSplitTitle}예요.</Text>
+                  ) : (
+                    <Pressable accessibilityRole="button" style={styles.primaryButton}
+                      onPress={() => setRoutineSettings((prev) => ({
+                        ...prev,
+                        nextSplit: nextSplitKind(prev.nextSplit ?? 'push'),
+                        completedWorkouts: [...(prev.completedWorkouts ?? []), { dateKey, kind: prev.nextSplit ?? 'push' }],
+                      }))}>
+                      <Text style={styles.primaryButtonText}>오늘 운동 완료 · 다음 분할로 넘기기</Text>
+                    </Pressable>
+                  )
+                ) : (
+                  <Text style={styles.sub}>다음 운동일은 {routinePlan.nextSplitTitle}예요.</Text>
+                )}
                 {routinePlan.today.exercises.length === 0 ? (
                   <View style={styles.card}>
                     <Text style={styles.cardTitle}>오늘은 휴식일이에요</Text>
@@ -1300,7 +1351,7 @@ export default function App() {
                       <Text style={styles.sub}>
                         {item.sets}세트 · {item.repRange[0]}~{item.repRange[1]}회 · 휴식 {item.restSec}초
                         {item.startWeightKg
-                          ? `\n시작 무게 범위 ${item.startWeightKg.min}~${item.startWeightKg.max}kg (보정 세트로 확정해요)`
+                          ? `\n시작 무게 범위 ${item.startWeightKg.min}~${item.startWeightKg.max}kg · ${item.weightUnitLabel} (보정 세트로 확정해요)`
                           : '\n맨몸으로 시작해요'}
                         {suggestion ? `\n지난 기록 기준 다음 무게 ${suggestion.nextWeightKg}kg · ${suggestion.reason}` : ''}
                       </Text>
@@ -1308,10 +1359,14 @@ export default function App() {
                     </Pressable>
                   );
                 })}
+                {routinePlan.today.excluded.map((ex) => (
+                  <Text key={ex.name} style={styles.footnote}>제외: {ex.name} — {ex.reason}</Text>
+                ))}
                 <Text style={styles.sub}>마무리: {routinePlan.today.cardio}</Text>
                 <Text style={styles.footnote}>시작 무게는 인바디·체중 기준 대략적인 범위예요. 첫 세트는 가볍게 시작해 2~3개 더 할 수 있을 때 멈추는 지점(RIR 2~3)에서 실제 무게를 확정해요. 통증이나 어지럼이 있으면 중단해요.</Text>
 
-                <Text style={styles.sectionLabel}>주간 분할표</Text>
+                <Text style={styles.sectionLabel}>주간 예상 일정 (굴리는 방식)</Text>
+                <Text style={styles.sub}>운동을 놓치면 그 분할이 다음 운동일로 밀려요. 완료 버튼을 눌러야 다음 분할로 넘어가요.</Text>
                 {routinePlan.week.map((day) => (
                   <View key={day.weekday} style={styles.recordRow}>
                     <View style={styles.recordBody}>

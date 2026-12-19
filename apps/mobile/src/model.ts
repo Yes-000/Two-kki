@@ -16,6 +16,9 @@ import {
   type Goal,
   type MealSlot,
   type NextTwoMealsPlan,
+  type PainArea,
+  type Readiness,
+  type TrainingSplit,
   type SegmentalMuscle,
   type Sex,
   type WeightTrend,
@@ -96,6 +99,7 @@ export function buildExportPayload(state: {
   inbodies: InBodyRecord[];
   exercises: ExerciseRecord[];
   performances?: PerformanceRecord[];
+  routineSettings?: RoutineSettings;
   consent: HealthConsent | null;
 }): string {
   const stripPhoto = <T extends { photoUri?: string }>(item: T) => ({
@@ -113,6 +117,7 @@ export function buildExportPayload(state: {
       인바디기록: state.inbodies.map(stripPhoto),
       운동기록: state.exercises,
       수행기록: state.performances ?? [],
+      루틴설정: state.routineSettings ?? null,
     },
     null,
     2,
@@ -183,6 +188,9 @@ export interface DayExtras {
   exerciseExtraKcal?: number;
   /** 사용자가 "안 먹었어요"로 확인한 끼니. 0 기록과 구분해 다음 슬롯에서 제외한다. */
   skippedLabels?: MealLabel[];
+  /** 루틴 식단 목표(운동일/휴식일·제지방 단백질)를 다음 두 끼 계산에 연결한다. */
+  targetKcalOverride?: number;
+  proteinGOverride?: number;
 }
 
 export type MealSituation = '집밥' | '편의점' | '배달';
@@ -215,7 +223,7 @@ export function buildDayView(
   extras: DayExtras = {},
 ): DayView {
   const bmr = estimateBmr({ ...profile, leanBodyMassKg: extras.leanBodyMassKg });
-  const target = dailyTarget({
+  const baseTarget = dailyTarget({
     sex: profile.sex,
     weightKg: profile.weightKg,
     bmrKcal: bmr.kcal,
@@ -223,6 +231,11 @@ export function buildDayView(
     goal: profile.goal,
     resistanceTraining: profile.resistanceTraining,
   });
+  const target = {
+    ...baseTarget,
+    targetKcal: extras.targetKcalOverride ?? baseTarget.targetKcal,
+    proteinG: extras.proteinGOverride ?? baseTarget.proteinG,
+  };
 
   const today = records.filter((r) => r.dateKey === dateKey);
   const consumedKcal = today.reduce((sum, r) => sum + r.kcal, 0);
@@ -420,13 +433,33 @@ export interface RoutineSettings {
   daysPerWeek: TrainingDaysPerWeek;
   experience: ExperienceLevel;
   equipment: Equipment;
+  /** 굴리는 방식: 다음 운동일에 할 분할. 완료하면 다음 분할로 넘어간다. */
+  nextSplit?: TrainingSplit;
+  /** 오늘 컨디션(준비도). 날짜가 바뀌면 보통으로 되돌린다. */
+  readiness?: Readiness;
+  readinessDateKey?: string;
+  /** 통증 부위. 해당 종목은 대안으로 바꾸거나 제외한다. */
+  painAreas?: PainArea[];
+  /** 완료한 운동 기록(날짜·분할). 디로드 주기 계산에도 쓴다. */
+  completedWorkouts?: Array<{ dateKey: string; kind: TrainingSplit }>;
 }
 
 export const DEFAULT_ROUTINE_SETTINGS: RoutineSettings = {
   daysPerWeek: 5,
   experience: 'beginner',
   equipment: 'gym',
+  nextSplit: 'push',
+  readiness: 'normal',
+  painAreas: [],
+  completedWorkouts: [],
 };
+
+/** 4주 블록의 마지막 주(주당 일수만큼의 운동)는 디로드로 본다. */
+export function isDeloadWeek(settings: RoutineSettings): boolean {
+  const done = settings.completedWorkouts?.length ?? 0;
+  const block = settings.daysPerWeek * 4;
+  return done >= block - settings.daysPerWeek && done % block >= block - settings.daysPerWeek;
+}
 
 /** 종목 수행 기록. 다음 무게는 이 기록의 이중 점진으로 정한다. */
 export interface PerformanceRecord {
@@ -467,6 +500,9 @@ export function buildRoutineView(input: {
   const latestWeight = [...input.weights].sort((a, b) => b.createdAt - a.createdAt)[0];
   return dailyPlan({
     sex: input.profile.sex,
+    ageYears: input.profile.ageYears,
+    heightCm: input.profile.heightCm,
+    leanBodyMassKg: input.inbody ? leanBodyMassOf(input.inbody) : undefined,
     weightKg: latestWeight?.weightKg ?? input.profile.weightKg,
     bmrKcal: bmr.kcal,
     activityLevel: input.profile.activityLevel,
@@ -478,6 +514,13 @@ export function buildRoutineView(input: {
     trendKgPerWeek: weightView.trend.trendKgPerWeek,
     trendEligible: weightView.trend.eligible,
     weekday: weekdayOf(input.dateKey),
+    nextSplit: input.settings.nextSplit ?? 'push',
+    readiness:
+      input.settings.readinessDateKey === input.dateKey
+        ? input.settings.readiness ?? 'normal'
+        : 'normal',
+    painAreas: input.settings.painAreas ?? [],
+    deload: isDeloadWeek(input.settings),
   });
 }
 
